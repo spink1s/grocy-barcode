@@ -147,3 +147,5 @@ config/*
 
 # Igrnore VSCode settings
 .vscode/
+
+*.zip
