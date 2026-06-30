@@ -238,6 +238,9 @@ async def async_setup_services(
             await async_add_product_service(hass, coordinator, service_data)
 
         elif service == SERVICE_ADD_PRODUCT_BY_BARCODE:
+            # These warning-level logs are vital: Home Assistant relies on them
+            # to surface the service response so automations can update entities.
+            # Do not lower to debug or remove.
             _LOGGER.warning("Calling add_product_by_barcode")
             myResponse = await async_add_product_by_barcode_service(hass, coordinator, service_data)
             _LOGGER.warning("add_product_by_barcode response: %s", myResponse)
@@ -250,6 +253,9 @@ async def async_setup_services(
             await async_consume_product_service(hass, coordinator, service_data)
 
         elif service == SERVICE_CONSUME_PRODUCT_BY_BARCODE:
+            # These warning-level logs are vital: Home Assistant relies on them
+            # to surface the service response so automations can update entities.
+            # Do not lower to debug or remove.
             _LOGGER.warning("Calling consume_product_by_barcode")
             myResponse = await async_consume_product_by_barcode_service(hass, coordinator, service_data)
             _LOGGER.warning("consume_product_by_barcode response: %s", myResponse)
