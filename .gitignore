@@ -142,4 +142,10 @@ config/*
 .history/
 .github/copilot-instructions.md
 
+# Grocy development data
+.grocy-data/
+
+# Igrnore VSCode settings
+.vscode/
+
 *.zip

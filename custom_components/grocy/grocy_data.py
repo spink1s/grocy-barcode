@@ -10,9 +10,12 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.http import HomeAssistantView
-from pygrocy2.data_models.battery import Battery
-from pygrocy2.data_models.chore import Chore
-from pygrocy2.grocy import Grocy
+
+from grocy import Grocy
+from grocy.data_models.battery import Battery
+from grocy.data_models.chore import Chore
+from grocy.data_models.product import Product
+from grocy.grocy_api_client import CurrentVolatileStockResponse
 
 from .const import (
     ATTR_BATTERIES,
@@ -32,7 +35,7 @@ from .const import (
     CONF_PORT,
     CONF_URL,
 )
-from .helpers import MealPlanItemWrapper, ProductWrapper, extract_base_url_and_path
+from .helpers import MealPlanItemWrapper, extract_base_url_and_path
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,6 +47,7 @@ class GrocyData:
         """Initialize Grocy data."""
         self.hass = hass
         self.api = api
+        self.due_soon_days: int | None = None
         self.entity_update_method = {
             ATTR_STOCK: self.async_update_stock,
             ATTR_CHORES: self.async_update_chores,
@@ -69,10 +73,7 @@ class GrocyData:
         """Update stock data."""
 
         def wrapper():
-            return [
-                ProductWrapper(item, self.hass)
-                for item in self.api._api_client.get_stock()
-            ]
+            return self.api.stock.current()
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -80,7 +81,7 @@ class GrocyData:
         """Update chores data."""
 
         def wrapper() -> list[Chore]:
-            return self.api.chores(True)
+            return self.api.chores.list(get_details=True)
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -89,7 +90,7 @@ class GrocyData:
         query_filter = [f"next_estimated_execution_time<{datetime.now()}"]
 
         def wrapper():
-            return self.api.chores(get_details=True, query_filters=query_filter)
+            return self.api.chores.list(get_details=True, query_filters=query_filter)
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -97,13 +98,47 @@ class GrocyData:
         """Get the configuration from Grocy."""
 
         def wrapper():
-            return self.api.get_system_config()
+            config = self.api.system.config()
+            try:
+                # Some Grocy setups expose this key in lowercase only.
+                for key in ("STOCK_DUE_SOON_DAYS", "stock_due_soon_days"):
+                    raw_val = self.api.users.get_setting(key)
+                    _LOGGER.debug("Read user setting %s from Grocy: %r", key, raw_val)
+
+                    val = raw_val
+                    if isinstance(raw_val, dict):
+                        # Handle alternative payload shapes returned by library/API.
+                        for field in ("value", "setting_value"):
+                            if field in raw_val:
+                                val = raw_val[field]
+                                break
+
+                    if val is None:
+                        continue
+
+                    try:
+                        self.due_soon_days = int(val)
+                        _LOGGER.debug(
+                            "Using due_soon_days=%s from key %s",
+                            self.due_soon_days,
+                            key,
+                        )
+                        break
+                    except (TypeError, ValueError):
+                        _LOGGER.debug(
+                            "Ignoring invalid due soon setting value for key %s: %r",
+                            key,
+                            val,
+                        )
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.debug("Could not read STOCK_DUE_SOON_DAYS from Grocy")
+            return config
 
         return await self.hass.async_add_executor_job(wrapper)
 
     async def async_update_tasks(self):
         """Update tasks data."""
-        return await self.hass.async_add_executor_job(self.api.tasks)
+        return await self.hass.async_add_executor_job(self.api.tasks.list)
 
     async def async_update_overdue_tasks(self):
         """Update overdue tasks data."""
@@ -116,7 +151,7 @@ class GrocyData:
         ]
 
         def wrapper():
-            return self.api.tasks(query_filters=and_query_filter)
+            return self.api.tasks.list(query_filters=and_query_filter)
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -124,7 +159,7 @@ class GrocyData:
         """Update shopping list data."""
 
         def wrapper():
-            return self.api.shopping_list(True)
+            return self.api.shopping_list.items(get_details=True)
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -132,7 +167,34 @@ class GrocyData:
         """Update expiring products data."""
 
         def wrapper():
-            return self.api.due_products(True)
+            if self.due_soon_days is not None:
+                # Pass the Grocy-configured due_soon_days to the API.
+                # Without this, the API defaults to 5 days regardless of the
+                # STOCK_DUE_SOON_DAYS system setting.
+                api_client = self.api._api_client
+                _LOGGER.debug(
+                    "Fetching expiring products from stock/volatile with due_soon_days=%s",
+                    self.due_soon_days,
+                )
+                raw = api_client._do_get_request(
+                    f"stock/volatile?due_soon_days={self.due_soon_days}"
+                )
+                if not raw:
+                    _LOGGER.debug("stock/volatile returned empty payload")
+                    return []
+                volatile = CurrentVolatileStockResponse(**raw)
+                _LOGGER.debug(
+                    "stock/volatile due_products count=%s",
+                    len(volatile.due_products or []),
+                )
+                products = [
+                    Product.from_stock_response(r)
+                    for r in (volatile.due_products or [])
+                ]
+                for item in products:
+                    item.get_details(api_client)
+                return products
+            return self.api.stock.due_products(get_details=True)
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -140,7 +202,7 @@ class GrocyData:
         """Update expired products data."""
 
         def wrapper():
-            return self.api.expired_products(True)
+            return self.api.stock.expired_products(get_details=True)
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -148,7 +210,7 @@ class GrocyData:
         """Update overdue products data."""
 
         def wrapper():
-            return self.api.overdue_products(True)
+            return self.api.stock.overdue_products(get_details=True)
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -156,7 +218,7 @@ class GrocyData:
         """Update missing products data."""
 
         def wrapper():
-            return self.api.missing_products(True)
+            return self.api.stock.missing_products(get_details=True)
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -168,7 +230,9 @@ class GrocyData:
         query_filter = [f"day>{yesterday.date()}"]
 
         def wrapper():
-            meal_plan = self.api.meal_plan(get_details=True, query_filters=query_filter)
+            meal_plan = self.api.meal_plan.items(
+                get_details=True, query_filters=query_filter
+            )
             plan = [MealPlanItemWrapper(item) for item in meal_plan]
             return sorted(plan, key=lambda item: item.meal_plan.day)
 
@@ -178,7 +242,7 @@ class GrocyData:
         """Update batteries."""
 
         def wrapper():
-            return self.api.batteries(get_details=True)
+            return self.api.batteries.list(get_details=True)
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -187,7 +251,7 @@ class GrocyData:
 
         def wrapper():
             filter_query = [f"next_estimated_charge_time<{datetime.now()}"]
-            return self.api.batteries(filter_query, get_details=True)
+            return self.api.batteries.list(filter_query, get_details=True)
 
         return await self.hass.async_add_executor_job(wrapper)
 

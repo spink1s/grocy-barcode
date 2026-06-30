@@ -5,14 +5,16 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from pygrocy2.data_models.battery import Battery
-from pygrocy2.data_models.chore import Chore
-from pygrocy2.data_models.product import Product, ShoppingListProduct
-from pygrocy2.data_models.task import Task
-from pygrocy2.grocy import Grocy
+
+from grocy import Grocy
+from grocy.data_models.battery import Battery
+from grocy.data_models.chore import Chore
+from grocy.data_models.product import Product, ShoppingListProduct
+from grocy.data_models.task import Task
 
 from .const import (
     CONF_API_KEY,
@@ -57,6 +59,7 @@ class GrocyDataUpdateCoordinator(DataUpdateCoordinator[GrocyCoordinatorData]):
     def __init__(
         self,
         hass: HomeAssistant,
+        config_entry: ConfigEntry,
     ) -> None:
         """Initialize Grocy data update coordinator."""
         super().__init__(
@@ -65,6 +68,8 @@ class GrocyDataUpdateCoordinator(DataUpdateCoordinator[GrocyCoordinatorData]):
             name=DOMAIN,
             update_interval=SCAN_INTERVAL,
         )
+
+        self.config_entry = config_entry
 
         url = self.config_entry.data[CONF_URL]
         api_key = self.config_entry.data[CONF_API_KEY]
@@ -84,18 +89,34 @@ class GrocyDataUpdateCoordinator(DataUpdateCoordinator[GrocyCoordinatorData]):
     async def _async_update_data(self) -> GrocyCoordinatorData:
         """Fetch data."""
         data = GrocyCoordinatorData()
+        errors: dict[str, Exception] = {}
+        successful_updates = 0
+
         for entity in self.entities:
             if not entity.enabled:
                 _LOGGER.debug("Entity %s is disabled", entity.entity_id)
                 continue
 
+            # Skip calendar entity - it doesn't use coordinator data
+            if (
+                not hasattr(entity, "entity_description")
+                or entity.entity_description.key == "calendar"
+            ):
+                continue
+
+            key = entity.entity_description.key
             try:
-                data[
-                    entity.entity_description.key
-                ] = await self.grocy_data.async_update_data(
-                    entity.entity_description.key
-                )
+                data[key] = await self.grocy_data.async_update_data(key)
+                successful_updates += 1
             except Exception as error:  # pylint: disable=broad-except
-                raise UpdateFailed(f"Update failed: {error}") from error
+                _LOGGER.error("Failed to update %s: %s", key, error)
+                errors[key] = error
+                previous = getattr(self, "data", None)
+                if previous is not None:
+                    data[key] = previous[key]
+
+        # Only raise UpdateFailed if every entity update failed
+        if errors and successful_updates == 0:
+            raise UpdateFailed(f"All updates failed. Errors: {errors}")
 
         return data

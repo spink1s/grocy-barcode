@@ -1,0 +1,116 @@
+version: '3'
+
+tasks:
+  install:
+    desc: install all dependencies including dev dependencies
+    cmds:
+      - uv sync --dev --frozen
+      - uv run pre-commit install
+
+  deps:
+    desc: Install dependencies
+    cmds:
+      - uv sync --frozen
+
+  test:
+    desc: Run pytest suite
+    cmds:
+      - uv run pytest
+
+  test:cov:
+    desc: Run pytest with coverage reporting
+    cmds:
+      - uv run pytest tests/ --cov=custom_components.grocy --cov-report=term-missing -v
+
+  check:features:
+    desc: Validate test-to-feature mapping consistency
+    cmds:
+      - uv run python docs/check_coverage.py
+
+  ci:
+    desc: Run all CI checks (tests + feature coverage)
+    cmds:
+      - task: test
+      - task: check:features
+
+  docs:serve:
+    desc: Serve documentation locally with live reload
+    cmds:
+      - uv run --group docs mkdocs serve
+
+  docs:build:
+    desc: Build documentation site
+    cmds:
+      - uv run --group docs mkdocs build --strict
+
+
+  ha:restore:
+    desc: |
+      Restore Home Assistant backup into config without custom components.
+      To remove old Home Assistant files, run `git clean -fdX config/` first from the repo root.
+    dir: config
+    requires:
+      vars: [BACKUP]
+    cmds:
+      - tar -xf backups/{{.BACKUP}} homeassistant.tar.gz
+      - tar -xzf homeassistant.tar.gz --strip-components=1 --exclude custom_components
+      - rm homeassistant.tar.gz
+
+
+  ha:run:
+    desc: Run Home Assistant in foreground (Docker)
+    cmds:
+      - docker compose up homeassistant
+
+  ha:up:
+    desc: Start Home Assistant in daemon mode
+    cmds:
+      - docker compose up -d homeassistant
+
+  ha:down:
+    desc: Stop Home Assistant container
+    cmds:
+      - docker compose stop homeassistant
+
+  ha:restart:
+    desc: Restart Home Assistant container
+    cmds:
+      - docker compose up -d --force-recreate homeassistant
+
+  ha:logs:
+    desc: Tail Home Assistant logs
+    cmds:
+      - docker compose logs -f homeassistant
+
+  ha:shell:
+    desc: Access Home Assistant container shell
+    interactive: true
+    cmds:
+      - docker compose exec homeassistant bash
+
+  # Infrastructure/Grocy container management
+  grocy:up:
+    desc: Start grocy container in daemon mode
+    cmds:
+      - docker compose up -d grocy
+
+  grocy:down:
+    desc: Stop and remove grocy containers
+    cmds:
+      - docker compose down grocy
+
+  grocy:restart:
+    desc: Restart grocy containers
+    cmds:
+      - docker compose up -d --force-recreate grocy
+
+  grocy:logs:
+    desc: Show grocy container logs
+    cmds:
+      - docker compose logs -f grocy
+
+  grocy:shell:
+    desc: Access grocy container shell
+    interactive: true
+    cmds:
+      - docker compose exec grocy bash

@@ -14,6 +14,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 
+from .config_flow import async_migrate_entry
 from .const import (
     ATTR_BATTERIES,
     ATTR_CHORES,
@@ -36,6 +37,8 @@ from .coordinator import GrocyDataUpdateCoordinator
 from .grocy_data import GrocyData, async_setup_endpoint_for_image_proxy
 from .services import async_setup_services, async_unload_services
 
+__all__ = ["async_migrate_entry"]
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -43,7 +46,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry):
     """Set up this integration using UI."""
     _LOGGER.info(STARTUP_MESSAGE)
 
-    coordinator: GrocyDataUpdateCoordinator = GrocyDataUpdateCoordinator(hass)
+    coordinator: GrocyDataUpdateCoordinator = GrocyDataUpdateCoordinator(
+        hass, config_entry
+    )
 
     try:
         coordinator.available_entities = await _async_get_available_entities(

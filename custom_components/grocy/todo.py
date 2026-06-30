@@ -18,11 +18,12 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from pygrocy2.data_models.battery import Battery
-from pygrocy2.data_models.chore import Chore
-from pygrocy2.data_models.meal_items import MealPlanItem
-from pygrocy2.data_models.product import Product, ShoppingListProduct
-from pygrocy2.data_models.task import Task
+
+from grocy.data_models.battery import Battery
+from grocy.data_models.chore import Chore
+from grocy.data_models.meal_items import MealPlanItem
+from grocy.data_models.product import Product, ShoppingListProduct
+from grocy.data_models.task import Task
 
 from .const import (
     ATTR_BATTERIES,
@@ -46,7 +47,6 @@ from .services import (
     SERVICE_OBJECT_ID,
     SERVICE_PRODUCT_ID,
     SERVICE_RECIPE_ID,
-    SERVICE_SHOPPING_LIST_ID,
     SERVICE_SKIPPED,
     SERVICE_TASK_ID,
     async_add_generic_service,
@@ -55,7 +55,7 @@ from .services import (
     async_consume_recipe_service,
     async_delete_generic_service,
     async_execute_chore_service,
-    async_remove_product_in_shopping_list,
+    async_mark_shopping_list_item_done,
     async_track_battery_service,
 )
 
@@ -212,18 +212,18 @@ class GrocyTodoItem(TodoItem):
                 status=TodoItemStatus.NEEDS_ACTION
                 if (item.available_amount or 0) > 0
                 else TodoItemStatus.COMPLETED,
-                # TODO, the description attribute isn't pulled for products in pygrocy
                 description=None,
             )
         elif isinstance(item, ShoppingListProduct):
+            amount = item.amount or 0
+            product_name = item.product.name if item.product else "Unknown product"
             super().__init__(
                 uid=item.id.__str__(),
-                summary=f"{item.amount:.2f}x {item.product.name}",
+                summary=f"{amount:.2f}x {product_name}",
                 due=None,
-                status=TodoItemStatus.NEEDS_ACTION
-                # TODO, needs the 'done' attribute instead; however, this isn't supported by pygrocy yet.
-                if item.amount > 0
-                else TodoItemStatus.COMPLETED,
+                status=TodoItemStatus.COMPLETED
+                if item.done
+                else TodoItemStatus.NEEDS_ACTION,
                 description=item.note or None,
             )
         elif isinstance(item, Task):
@@ -289,7 +289,7 @@ class GrocyTodoListEntity(GrocyEntity, TodoListEntity):
     async def async_create_todo_item(self, item: TodoItem) -> None:
         """Add an item to the To-do list."""
         if self.entity_description.key == ATTR_BATTERIES:
-            # TODO pygrocy needs support for empty description, empty used_in
+            # TODO grocy-py needs support for empty description, empty used_in
             await async_add_generic_service(
                 self.hass,
                 self.coordinator,
@@ -379,20 +379,14 @@ class GrocyTodoListEntity(GrocyEntity, TodoListEntity):
                 # I Probably need to cache the chore completion, so that I can undo it...
                 raise NotImplementedError(self.entity_description.key)
         elif self.entity_description.key == ATTR_SHOPPING_LIST:
-            if item.status == TodoItemStatus.COMPLETED:
-                # TODO pygrocy doesn't track shopping lists, but they are needed here
-                grocy_item = self._get_grocy_item(item.uid)
-                await async_remove_product_in_shopping_list(
-                    self.hass,
-                    self.coordinator,
-                    {
-                        SERVICE_SHOPPING_LIST_ID: 1,
-                        SERVICE_PRODUCT_ID: grocy_item.product_id,
-                        SERVICE_AMOUNT: grocy_item.amount,
-                    },
-                )
-            else:
-                raise NotImplementedError(self.entity_description.key)
+            await async_mark_shopping_list_item_done(
+                self.hass,
+                self.coordinator,
+                {
+                    SERVICE_OBJECT_ID: int(item.uid),
+                    "done": item.status == TodoItemStatus.COMPLETED,
+                },
+            )
         elif self.entity_description.key == ATTR_STOCK:
             if item.status == TodoItemStatus.COMPLETED:
                 grocy_item = self._get_grocy_item(item.uid)
