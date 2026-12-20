@@ -27,6 +27,8 @@
             "reconfigure": {
                 "data": {
                     "api_key": "Grocy API-sleutel",
+                    "calendar_fix_timezone": "Tijdzone voor kalender corrigeren",
+                    "calendar_sync_interval": "Interval voor kalendersynchronisatie (minuten)",
                     "port": "Poortnummer (9192)",
                     "url": "Grocy API-URL",
                     "verify_ssl": "SSL-certificaat verifiëren"

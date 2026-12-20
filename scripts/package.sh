@@ -37,4 +37,3 @@ echo "  File: $OUTPUT_FILE"
 echo "  Size: $(du -h "$OUTPUT_FILE" | cut -f1)"
 echo ""
 echo "Ready to upload to GitHub releases!"
-

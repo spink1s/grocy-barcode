@@ -27,6 +27,8 @@
             "reconfigure": {
                 "data": {
                     "api_key": "Clé API Grocy",
+                    "calendar_fix_timezone": "Corriger le fuseau horaire du calendrier",
+                    "calendar_sync_interval": "Intervalle de synchronisation du calendrier (minutes)",
                     "port": "Numéro de port (9192)",
                     "url": "URL de l'API Grocy",
                     "verify_ssl": "Vérifier le certificat SSL"

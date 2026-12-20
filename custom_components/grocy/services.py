@@ -286,7 +286,9 @@ def _async_get_coordinator(hass: HomeAssistant) -> GrocyDataUpdateCoordinator:
 def async_setup_services(hass: HomeAssistant) -> None:
     """Register the Grocy actions. Call it once, from ``async_setup``."""
 
-    async def async_call_grocy_service(service_call: ServiceCall) -> ServiceResponse | None:
+    async def async_call_grocy_service(
+        service_call: ServiceCall,
+    ) -> ServiceResponse | None:
         """Call correct Grocy service."""
         coordinator = _async_get_coordinator(hass)
         service = service_call.service
@@ -300,9 +302,11 @@ def async_setup_services(hass: HomeAssistant) -> None:
             # to surface the service response so automations can update entities.
             # Do not lower to debug or remove.
             _LOGGER.warning("Calling add_product_by_barcode")
-            myResponse = await async_add_product_by_barcode_service(hass, coordinator, service_data)
-            _LOGGER.warning("add_product_by_barcode response: %s", myResponse)
-            return myResponse
+            my_response = await async_add_product_by_barcode_service(
+                hass, coordinator, service_data
+            )
+            _LOGGER.warning("add_product_by_barcode response: %s", my_response)
+            return my_response
 
         elif service == SERVICE_OPEN_PRODUCT:
             await async_open_product_service(hass, coordinator, service_data)
@@ -315,9 +319,11 @@ def async_setup_services(hass: HomeAssistant) -> None:
             # to surface the service response so automations can update entities.
             # Do not lower to debug or remove.
             _LOGGER.warning("Calling consume_product_by_barcode")
-            myResponse = await async_consume_product_by_barcode_service(hass, coordinator, service_data)
-            _LOGGER.warning("consume_product_by_barcode response: %s", myResponse)
-            return myResponse
+            my_response = await async_consume_product_by_barcode_service(
+                hass, coordinator, service_data
+            )
+            _LOGGER.warning("consume_product_by_barcode response: %s", my_response)
+            return my_response
 
         elif service == SERVICE_EXECUTE_CHORE:
             await async_execute_chore_service(hass, coordinator, service_data)
@@ -412,7 +418,8 @@ async def async_add_product_service(
 
 
 def _legacy_lookup_product_by_barcode(stock, barcode: str) -> None:
-    """Fail with a clear error when Grocy has no product for this barcode.
+    r"""
+    Fail with a clear error when Grocy has no product for this barcode.
 
     Keep the ``Barcode:<digits>`` spelling in the message: the
     ``automation.grocy_barcode_not_found`` automation extracts the barcode from

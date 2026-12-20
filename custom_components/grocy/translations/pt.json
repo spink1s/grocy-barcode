@@ -27,6 +27,8 @@
             "reconfigure": {
                 "data": {
                     "api_key": "Grocy chave da API",
+                    "calendar_fix_timezone": "Corrigir fuso horário do calendário",
+                    "calendar_sync_interval": "Intervalo de sincronização do calendário (minutos)",
                     "port": "Número da Porta (9192)",
                     "url": "URL da API do Grocy",
                     "verify_ssl": "Verificar o certificado SSL Certificate"
