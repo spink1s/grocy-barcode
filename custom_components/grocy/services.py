@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import voluptuous as vol
@@ -261,12 +262,10 @@ SERVICES_WITH_ACCOMPANYING_SCHEMA: list[tuple[str, vol.Schema]] = [
     (
         SERVICE_ADD_MISSING_PRODUCTS_TO_SHOPPING_LIST,
         SERVICE_ADD_MISSING_PRODUCTS_TO_SHOPPING_LIST_SCHEMA,
-        False,
     ),
     (
         SERVICE_REMOVE_PRODUCT_IN_SHOPPING_LIST,
         SERVICE_REMOVE_PRODUCT_IN_SHOPPING_LIST_SCHEMA,
-        False,
     ),
     (SERVICE_SYNC_CALENDAR, SERVICE_SYNC_CALENDAR_SCHEMA),
     (SERVICE_INVENTORY_PRODUCT, SERVICE_INVENTORY_PRODUCT_SCHEMA),
@@ -363,6 +362,23 @@ def async_setup_services(hass: HomeAssistant) -> None:
     for service, schema in SERVICES_WITH_ACCOMPANYING_SCHEMA:
         hass.services.async_register(DOMAIN, service, async_call_grocy_service, schema)
 
+    # Legacy barcode scan services kept for backwards compatibility with the
+    # barcode-scanner automations; they return the product as a response.
+    for service, schema in (
+        (SERVICE_ADD_PRODUCT_BY_BARCODE, SERVICE_ADD_PRODUCT_BY_BARCODE_SCHEMA),
+        (
+            SERVICE_CONSUME_PRODUCT_BY_BARCODE,
+            SERVICE_CONSUME_PRODUCT_BY_BARCODE_SCHEMA,
+        ),
+    ):
+        hass.services.async_register(
+            DOMAIN,
+            service,
+            async_call_grocy_service,
+            schema,
+            supports_response=SupportsResponse.ONLY,
+        )
+
     async def async_call_scan_barcode(service_call: ServiceCall) -> ServiceResponse:
         """Change the stock of the product with this barcode, and return it."""
         coordinator = _async_get_coordinator(hass)
@@ -395,25 +411,54 @@ async def async_add_product_service(
     await hass.async_add_executor_job(wrapper)
 
 
+def _legacy_lookup_product_by_barcode(stock, barcode: str) -> None:
+    """Fail with a clear error when Grocy has no product for this barcode.
+
+    Keep the ``Barcode:<digits>`` spelling in the message: the
+    ``automation.grocy_barcode_not_found`` automation extracts the barcode from
+    the automation error message with the regex ``Barcode:(\\d+)``.
+    """
+    try:
+        product = stock.product_by_barcode(barcode)
+    except GrocyError as error:
+        if error.is_client_error:
+            msg = f"Grocy has no product with Barcode:{barcode}"
+            raise ServiceValidationError(msg) from error
+        raise HomeAssistantError(f"Grocy error: {error}") from error
+    if product is None:
+        msg = f"Grocy has no product with Barcode:{barcode}"
+        raise ServiceValidationError(msg)
+
+
+def _legacy_barcode_response(product: Product) -> dict[str, Any]:
+    """Convert the Product to the response dict used by the barcode automations."""
+    return {
+        "id": product.id,
+        "name": product.name,
+        "available_amount": product.available_amount,
+    }
+
+
 async def async_add_product_by_barcode_service(
     hass: HomeAssistant, coordinator: GrocyDataUpdateCoordinator, data
 ) -> ServiceResponse:
     """Add a product by barcode in Grocy."""
     barcode = data[SERVICE_BARCODE]
     amount = data[SERVICE_AMOUNT]
-    price = data.get(SERVICE_PRICE, "")
+    price_raw = data.get(SERVICE_PRICE)
+    price = float(price_raw) if price_raw not in (None, "") else None
 
     def wrapper():
-        return coordinator.grocy_api.add_product_by_barcode(barcode, amount, price)
+        stock = coordinator.grocy_api.stock
+        _legacy_lookup_product_by_barcode(stock, barcode)
+        try:
+            return stock.add_by_barcode(barcode, amount, price, get_details=True)
+        except GrocyError as error:
+            msg = f"Grocy did not add {amount:g} of Barcode:{barcode}: {error.message}"
+            raise HomeAssistantError(msg) from error
 
     product = await hass.async_add_executor_job(wrapper)
-    # Convert Product object to a JSON-serializable dictionary
-    product_dict = {
-        "id": product.id,
-        "name": product.name,
-        "available_amount": product.available_amount,
-    }
-    return product_dict
+    return _legacy_barcode_response(product)
 
 
 async def async_open_product_service(
@@ -461,6 +506,32 @@ async def async_consume_product_service(
         )
 
     await hass.async_add_executor_job(wrapper)
+
+
+async def async_consume_product_by_barcode_service(
+    hass: HomeAssistant, coordinator: GrocyDataUpdateCoordinator, data
+) -> ServiceResponse:
+    """Consume a product by barcode in Grocy."""
+    barcode = data[SERVICE_BARCODE]
+    amount = data[SERVICE_AMOUNT]
+    spoiled = data.get(SERVICE_SPOILED, False)
+
+    def wrapper():
+        stock = coordinator.grocy_api.stock
+        _legacy_lookup_product_by_barcode(stock, barcode)
+        try:
+            return stock.consume_by_barcode(
+                barcode, amount, spoiled=spoiled, get_details=True
+            )
+        except GrocyError as error:
+            msg = (
+                f"Grocy did not consume {amount:g} of Barcode:{barcode}: "
+                f"{error.message}"
+            )
+            raise HomeAssistantError(msg) from error
+
+    product = await hass.async_add_executor_job(wrapper)
+    return _legacy_barcode_response(product)
 
 
 async def async_inventory_product_service(

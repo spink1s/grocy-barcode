@@ -1,12 +1,12 @@
 {
   "domain": "grocy",
   "name": "Grocy",
-  "codeowners": ["@iamkarlson"],
+  "codeowners": ["@spink1s", "@iamkarlson"],
   "config_flow": true,
   "dependencies": ["http"],
-  "documentation": "https://github.com/iamkarlson/grocy",
+  "documentation": "https://github.com/spink1s/grocy-barcode",
   "iot_class": "local_polling",
-  "issue_tracker": "https://github.com/iamkarlson/grocy/issues",
+  "issue_tracker": "https://github.com/spink1s/grocy-barcode/issues",
   "loggers": ["grocy"],
   "requirements": ["grocy-py==1.8.1", "icalendar>=6.3.1"],
   "version": "2.4.1"

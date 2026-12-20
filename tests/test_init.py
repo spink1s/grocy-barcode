@@ -15,8 +15,6 @@ from grocy.errors import GrocyError
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
 
-pytestmark = pytest.mark.feature("configuration_setup")
-
 from custom_components.grocy import (
     _async_get_available_entities,
     async_setup,

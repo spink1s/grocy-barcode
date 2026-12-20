@@ -28,6 +28,7 @@ from custom_components.grocy.helpers import (
 from custom_components.grocy.json_encoder import CustomJSONEncoder
 from tests.factories import (
     DummyMealPlanItem,
+    DummyProduct,
     DummyRecipe,
 )
 

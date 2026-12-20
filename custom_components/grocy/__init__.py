@@ -44,8 +44,6 @@ from .services import async_setup_services
 
 __all__ = ["async_migrate_entry"]
 
-__all__ = ["async_migrate_entry"]
-
 _LOGGER = logging.getLogger(__name__)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
