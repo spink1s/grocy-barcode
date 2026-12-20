@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from http import HTTPStatus
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -15,6 +17,7 @@ from grocy.data_models.battery import Battery
 from grocy.data_models.chore import Chore
 from grocy.data_models.product import Product, ShoppingListProduct
 from grocy.data_models.task import Task
+from grocy.errors import GrocyError
 
 from .const import (
     CONF_API_KEY,
@@ -25,9 +28,11 @@ from .const import (
     SCAN_INTERVAL,
 )
 from .grocy_data import GrocyData
-from .helpers import MealPlanItemWrapper, extract_base_url_and_path
+from .helpers import MealPlanItemWrapper, RecipeWrapper, extract_base_url_and_path
 
 _LOGGER = logging.getLogger(__name__)
+
+type GrocyConfigEntry = ConfigEntry[GrocyDataUpdateCoordinator]
 
 
 @dataclass
@@ -42,6 +47,7 @@ class GrocyCoordinatorData:
     overdue_chores: list[Chore] | None = None
     overdue_products: list[Product] | None = None
     overdue_tasks: list[Task] | None = None
+    recipes: list[RecipeWrapper] | None = None
     shopping_list: list[ShoppingListProduct] | None = None
     stock: list[Product] | None = None
     tasks: list[Task] | None = None
@@ -56,20 +62,21 @@ class GrocyCoordinatorData:
 class GrocyDataUpdateCoordinator(DataUpdateCoordinator[GrocyCoordinatorData]):
     """Grocy data update coordinator."""
 
+    config_entry: GrocyConfigEntry
+
     def __init__(
         self,
         hass: HomeAssistant,
-        config_entry: ConfigEntry,
+        config_entry: GrocyConfigEntry,
     ) -> None:
         """Initialize Grocy data update coordinator."""
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name=DOMAIN,
             update_interval=SCAN_INTERVAL,
         )
-
-        self.config_entry = config_entry
 
         url = self.config_entry.data[CONF_URL]
         api_key = self.config_entry.data[CONF_API_KEY]
@@ -81,7 +88,7 @@ class GrocyDataUpdateCoordinator(DataUpdateCoordinator[GrocyCoordinatorData]):
         self.grocy_api = Grocy(
             base_url, api_key, path=path, port=port, verify_ssl=verify_ssl
         )
-        self.grocy_data = GrocyData(hass, self.grocy_api)
+        self.grocy_data = GrocyData(hass, self.grocy_api, url)
 
         self.available_entities: list[str] = []
         self.entities: list[Entity] = []
@@ -109,6 +116,14 @@ class GrocyDataUpdateCoordinator(DataUpdateCoordinator[GrocyCoordinatorData]):
                 data[key] = await self.grocy_data.async_update_data(key)
                 successful_updates += 1
             except Exception as error:  # pylint: disable=broad-except
+                # A 401 affects every entity; HA then asks the user for a new key.
+                # A 403 is one missing permission, so it stays an error of this entity.
+                if (
+                    isinstance(error, GrocyError)
+                    and error.status_code == HTTPStatus.UNAUTHORIZED
+                ):
+                    msg = f"Grocy rejected the API key: {error}"
+                    raise ConfigEntryAuthFailed(msg) from error
                 _LOGGER.error("Failed to update %s: %s", key, error)
                 errors[key] = error
                 previous = getattr(self, "data", None)

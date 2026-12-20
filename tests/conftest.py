@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.grocy.const import (
     CONF_API_KEY,
@@ -14,7 +14,42 @@ from custom_components.grocy.const import (
     DOMAIN,
 )
 
-pytest_plugins = "pytest_homeassistant_custom_component"
+
+def pytest_addoption(parser):
+    """Add --feature CLI option for filtering tests by feature group."""
+    parser.addoption(
+        "--feature",
+        action="store",
+        default=None,
+        help="Only run tests marked with @pytest.mark.feature(NAME)",
+    )
+
+
+def pytest_configure(config):
+    """Register custom markers."""
+    config.addinivalue_line(
+        "markers", "feature(name): mark test with feature group (see docs/FEATURES.md)"
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    """Filter tests by --feature option."""
+    feature_name = config.getoption("--feature")
+    if feature_name is None:
+        return
+    selected = []
+    deselected = []
+    for item in items:
+        dominated = False
+        for marker in item.iter_markers("feature"):
+            if feature_name in marker.args:
+                selected.append(item)
+                dominated = True  # noqa: F841
+                break
+        else:
+            deselected.append(item)
+    config.hook.pytest_deselected(items=deselected)
+    items[:] = selected
 
 
 def pytest_addoption(parser):
@@ -68,13 +103,12 @@ def config_entry_data_fixture() -> dict[str, object]:
 def mock_config_entry_fixture(
     config_entry_data: dict[str, object],
 ) -> MockConfigEntry:
-    entry = MockConfigEntry(
+    return MockConfigEntry(
         domain=DOMAIN,
         title="Grocy",
         data=config_entry_data,
         entry_id="test-entry",
     )
-    return entry
 
 
 @pytest.fixture(name="mock_grocy")

@@ -1,4 +1,5 @@
-"""Entity tests for sensors, binary sensors, todo lists, and coordinator data.
+"""
+Entity tests for sensors, binary sensors, todo lists, and coordinator data.
 
 Features: stock_management, shopping_list, chore_management, task_management,
           battery_tracking, meal_planning
@@ -9,7 +10,6 @@ from __future__ import annotations
 
 import datetime as dt
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 from grocy.data_models.task import Task
@@ -30,12 +30,13 @@ from custom_components.grocy.const import (
     ATTR_OVERDUE_CHORES,
     ATTR_OVERDUE_PRODUCTS,
     ATTR_OVERDUE_TASKS,
+    ATTR_RECIPES,
     ATTR_SHOPPING_LIST,
     ATTR_STOCK,
     ATTR_TASKS,
 )
 from custom_components.grocy.coordinator import GrocyCoordinatorData
-from custom_components.grocy.entity import GrocyEntity
+from custom_components.grocy.helpers import product_picture_url
 from custom_components.grocy.sensor import SENSORS, GrocySensorEntity
 from custom_components.grocy.todo import TODOS, GrocyTodoListEntity
 from tests.factories import (
@@ -101,6 +102,21 @@ def test_sensor_extra_state_attributes_are_json_safe() -> None:
 
 
 @pytest.mark.feature("stock_management")
+def test_sensor_stock_attributes_include_picture_url() -> None:
+    """Verify stock sensor products carry the proxy URL of their picture."""
+    entity = _build_sensor(ATTR_STOCK, [DummyProduct(picture_file_name="apple.jpg")])
+    product = entity.extra_state_attributes["products"][0]
+    assert product["picture_url"] == product_picture_url("apple.jpg")
+
+
+@pytest.mark.feature("stock_management")
+def test_sensor_stock_attributes_picture_url_none_without_picture() -> None:
+    """Verify a stock product without a picture reports no URL."""
+    entity = _build_sensor(ATTR_STOCK, [DummyProduct()])
+    assert entity.extra_state_attributes["products"][0]["picture_url"] is None
+
+
+@pytest.mark.feature("stock_management")
 def test_sensor_native_value_defaults_to_zero() -> None:
     """Verify stock sensor returns 0 when data is None."""
     entity = _build_sensor(ATTR_STOCK, None)
@@ -142,7 +158,7 @@ def test_todo_list_entity_exposes_items() -> None:
     item = todo_items[0]
     assert item.uid == "7"
     assert item.summary == "Task"
-    assert item.status == TodoItemStatus.COMPLETED
+    assert item.status == TodoItemStatus.NEEDS_ACTION
 
 
 @pytest.mark.feature("task_management")
@@ -191,6 +207,24 @@ def test_sensor_meal_plan_counts() -> None:
     assert entity.native_value == 1
     attrs = entity.extra_state_attributes
     assert "meals" in attrs
+
+
+@pytest.mark.feature("meal_planning")
+def test_sensor_recipes_counts() -> None:
+    """Verify recipes sensor counts correctly."""
+    from custom_components.grocy.helpers import RecipeWrapper
+
+    recipe_wrap = RecipeWrapper(
+        {"id": 1, "name": "Pizza", "picture_file_name": "pizza.jpg"},
+        True,
+        "http://example.com/",
+    )
+    entity = _build_sensor(ATTR_RECIPES, [recipe_wrap])
+    assert entity.native_value == 1
+    attrs = entity.extra_state_attributes
+    assert attrs["count"] == 1
+    assert "recipes" in attrs
+    assert attrs["recipes"][0]["all_ingredients_in_stock"] is True
 
 
 @pytest.mark.feature("shopping_list")
@@ -322,3 +356,25 @@ def test_coordinator_data_defaults_to_none() -> None:
     assert data.stock is None
     assert data.tasks is None
     assert data.batteries is None
+
+
+# ─── Recorder ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.feature("cross_cutting")
+@pytest.mark.parametrize(
+    ("entity_class", "description"),
+    [(GrocySensorEntity, d) for d in SENSORS]
+    + [(GrocyBinarySensorEntity, d) for d in BINARY_SENSORS],
+    ids=lambda value: getattr(value, "key", getattr(value, "__name__", "")),
+)
+def test_list_attributes_are_not_recorded(entity_class, description) -> None:
+    """Verify the recorder skips the list attributes and keeps the count."""
+    attributes = description.attributes_fn([])
+    lists = {key for key, value in attributes.items() if isinstance(value, list)}
+    unrecorded = entity_class._Entity__combined_unrecorded_attributes
+
+    assert lists
+    assert lists <= unrecorded
+    assert "count" not in unrecorded
+    assert "due_soon_days" not in unrecorded

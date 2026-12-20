@@ -35,7 +35,7 @@ Requires Grocy feature flag: `FEATURE_FLAG_STOCK`
 
 | Entity ID | State | Attributes | Icon |
 |-----------|-------|------------|------|
-| `sensor.grocy_stock` | Number of products in stock | `count`, `products` (list) | mdi:fridge-outline |
+| `sensor.grocy_stock` | Number of products in stock | `count`, `products` (list, each with `picture_url` and `quantity_unit_stock`) | mdi:fridge-outline |
 
 #### Binary Sensors
 
@@ -64,7 +64,8 @@ Add a quantity of a product to stock.
 |-----------|------|----------|-------------|
 | `product_id` | int | Yes | Grocy product ID |
 | `amount` | float | Yes | Quantity to add |
-| `price` | string | No | Price per unit (empty or omitted defaults to 0.0) |
+| `price` | string | No | Price per unit (empty or omitted: Grocy stores no price) |
+| `best_before_date` | string | No | Best before date as `YYYY-MM-DD`. Omitted means Grocy applies the product's default best before days |
 
 #### `grocy.consume_product_from_stock`
 
@@ -88,12 +89,51 @@ Open a product in stock (e.g., open a package).
 | `amount` | float | Yes | Quantity to open |
 | `allow_subproduct_substitution` | bool | No | Allow substitution (default: false) |
 
+#### `grocy.inventory_product`
+
+Set the stock amount of a product to the amount that you counted. Grocy adds or removes stock to get this amount.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `product_id` | int | Yes | Grocy product ID |
+| `new_amount` | float | Yes | Total amount after the inventory, in the stock unit (0 or more) |
+| `best_before_date` | date | No | Best before date of the stock that is added |
+| `location_id` | int | No | Location of the stock that is added |
+| `price` | string | No | Price per stock unit of the stock that is added |
+
+#### `grocy.scan_barcode`
+
+Add, consume or open the product with a barcode, or only look it up. For barcode scanners: an automation gets the barcode from the scanner and calls this action. The barcode can also be a Grocy label code such as `grcy:p:12`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `barcode` | string | Yes | Product barcode or Grocy label code |
+| `mode` | string | Yes | `add`, `consume`, `open` or `lookup` (lookup changes nothing) |
+| `amount` | float | No | Amount in the stock unit (default: 1, more than 0) |
+| `price` | float | No | Only for `add`. Price per stock unit. Omitted means Grocy stores no price |
+| `best_before_date` | date | No | Only for `add`. Omitted means Grocy applies the product's default best before days |
+| `spoiled` | bool | No | Only for `consume` (default: false) |
+
+The action returns response data (optional): `mode`, `barcode`, `product_id`, `name`, `amount`, `amount_opened`, `unit`, `unit_plural`, `best_before_date`. The amounts are the stock after the change, in the stock unit. An unknown barcode gives an error and changes nothing. If Grocy refuses the change (for example, not enough stock to consume), the error has the message of Grocy.
+
+Example with a mode helper:
+
+```yaml
+action: grocy.scan_barcode
+data:
+  barcode: "{{ trigger.event.data.barcode }}"
+  mode: "{{ states('input_select.grocy_scan_mode') }}"
+response_variable: scanned
+```
+
 ### Test Coverage
 
 | Test File | Test Function | What It Validates |
 |-----------|---------------|-------------------|
 | tests/test_entities.py | `test_sensor_native_value_counts_entities` | Stock sensor counts products correctly |
 | tests/test_entities.py | `test_sensor_extra_state_attributes_are_json_safe` | Stock sensor attributes are JSON-serializable |
+| tests/test_entities.py | `test_sensor_stock_attributes_include_picture_url` | Stock sensor products carry a picture URL |
+| tests/test_entities.py | `test_sensor_stock_attributes_picture_url_none_without_picture` | Stock product without a picture reports no URL |
 | tests/test_entities.py | `test_sensor_native_value_defaults_to_zero` | Stock sensor returns 0 when data is None |
 | tests/test_entities.py | `test_sensor_extra_state_attributes_none_data` | Sensor attributes return None when data is None |
 | tests/test_entities.py | `test_binary_sensor_reports_on_state` | Binary sensor reports ON when overdue products exist |
@@ -103,8 +143,19 @@ Open a product in stock (e.g., open a package).
 | tests/test_entities.py | `test_binary_sensor_missing_products` | Missing products binary sensor detects low stock |
 | tests/test_entities.py | `test_binary_sensor_none_data` | Binary sensor handles None data gracefully |
 | tests/test_services.py | `test_add_product_service_converts_price` | Price string is converted to float |
-| tests/test_services.py | `test_add_product_service_defaults_price_zero` | Empty price defaults to 0.0 |
-| tests/test_services.py | `test_add_product_service_no_price_key` | Missing price key defaults to 0.0 |
+| tests/test_services.py | `test_inventory_product_service` | Inventory sends the counted amount and the optional fields |
+| tests/test_services.py | `test_inventory_product_service_only_amount` | Inventory without optional fields sends no values for them |
+| tests/test_services.py | `test_inventory_product_schema_rejects_a_negative_amount` | A negative counted amount is rejected |
+| tests/test_services.py | `test_scan_barcode_lookup_changes_no_stock` | Scan lookup returns the product and changes no stock |
+| tests/test_services.py | `test_scan_barcode_add_returns_the_new_amount` | Scan add sends no price when none is given, and returns the new stock |
+| tests/test_services.py | `test_scan_barcode_add_with_price_and_date` | Scan add passes the price and the best before date |
+| tests/test_services.py | `test_scan_barcode_consume_and_open` | Scan consume (with spoiled) and open use the barcode calls |
+| tests/test_services.py | `test_scan_barcode_unknown_barcode` | An unknown barcode gives a clear error and changes no stock |
+| tests/test_services.py | `test_scan_barcode_grocy_refuses_the_change` | A refused change gives the message of Grocy |
+| tests/test_services.py | `test_scan_barcode_schema_rejects_bad_data` | Unknown mode, zero amount and empty barcode are rejected |
+| tests/test_services.py | `test_scan_barcode_action_returns_the_product` | The registered action returns the product as response data |
+| tests/test_services.py | `test_add_product_service_empty_price_sends_no_price` | An empty price sends no price |
+| tests/test_services.py | `test_add_product_service_no_price_key` | A missing price key sends no price |
 | tests/test_services.py | `test_open_product_service_uses_defaults` | Open product uses default parameter values |
 | tests/test_services.py | `test_open_product_with_substitution` | Open product handles substitution flag |
 | tests/test_services.py | `test_consume_product_service_handles_transaction_type` | Consume product converts transaction type |
@@ -119,6 +170,10 @@ Open a product in stock (e.g., open a package).
 | tests/test_todo.py | `test_todo_list_entity_stock_no_create` | Stock todo does not support CREATE |
 | tests/test_grocy_data.py | `test_async_update_stock_returns_products` | Stock data fetching returns products |
 | tests/test_grocy_data.py | `test_async_update_stock_empty` | Stock data fetching handles empty list |
+| tests/test_helpers.py | `test_product_picture_url_points_at_the_product_pictures_group` | Product pictures are proxied from the product pictures group |
+| tests/test_helpers.py | `test_product_picture_url_without_a_picture` | Product without a picture has no URL |
+| tests/test_helpers.py | `test_product_to_dict_adds_the_picture_url` | Serialized product carries its picture URL |
+| tests/test_helpers.py | `test_product_to_dict_without_a_picture` | Serialized product without a picture has a None URL |
 | tests/test_grocy_data.py | `test_async_update_expiring_products` | Expiring products data fetching works |
 | tests/test_grocy_data.py | `test_async_update_expired_products` | Expired products data fetching works |
 | tests/test_grocy_data.py | `test_async_update_overdue_products` | Overdue products data fetching works |
@@ -138,13 +193,15 @@ Requires Grocy feature flag: `FEATURE_FLAG_SHOPPINGLIST`
 
 | Entity ID | State | Attributes | Icon |
 |-----------|-------|------------|------|
-| `sensor.grocy_shopping_list` | Number of shopping list items | `count`, `products` (list) | mdi:cart-outline |
+| `sensor.grocy_shopping_list` | Number of shopping list items | `count`, `products` (list, each with `shopping_list_id`) | mdi:cart-outline |
 
 #### Todo Lists
 
 | Entity ID | Supports | Update behavior | Delete behavior |
 |-----------|----------|----------------|-----------------|
 | `todo.grocy_shopping_list` | UPDATE, DELETE | Marking complete marks item **done** in Grocy; marking needs_action marks it **undone** | Deletes shopping list item |
+
+Each item shows the amount with the stock unit of the product, for example `200 ml Cream` or `6 Pieces Eggs`. Grocy keeps the amount in the stock unit. The Grocy page can show the same item in another unit of the product. An item without a unit shows `2x Milk`.
 
 **Note:** Shopping list is the only todo that supports toggling back to "needs action" (undone). All other entity types raise NotImplementedError when trying to uncomplete.
 
@@ -186,6 +243,9 @@ Remove a product from a shopping list.
 | tests/test_todo.py | `test_todo_item_from_shopping_list_product_done` | Done item shows COMPLETED status |
 | tests/test_todo.py | `test_todo_item_from_shopping_list_product_no_product` | Missing product shows "Unknown product" |
 | tests/test_todo.py | `test_todo_item_from_shopping_list_product_string_done_flag` | Pydantic coerces string done flag |
+| tests/test_todo.py | `test_todo_item_from_shopping_list_product_with_stock_unit` | Summary shows the amount with the stock unit, singular or plural |
+| tests/test_todo.py | `test_todo_item_from_shopping_list_product_empty_note` | Empty note gives no description |
+| tests/test_todo.py | `test_remove_completed_items_removes_done_shopping_list_items` | Clear completed removes done shopping list items |
 | tests/test_todo.py | `test_async_update_todo_item_complete_shopping_list` | Completing marks item done |
 | tests/test_todo.py | `test_async_update_todo_item_uncomplete_shopping_list` | Uncompleting marks item undone |
 | tests/test_grocy_data.py | `test_async_update_shopping_list` | Shopping list data fetching |
@@ -216,7 +276,7 @@ Requires Grocy feature flag: `FEATURE_FLAG_CHORES`
 
 | Entity ID | Supports | Update behavior | Delete behavior |
 |-----------|----------|----------------|-----------------|
-| `todo.grocy_chores` | CREATE, UPDATE, DELETE | Marking complete **executes** the chore (done_by=1) | Deletes chore |
+| `todo.grocy_chores` | CREATE, UPDATE, DELETE | Marking complete **executes** the chore for the owner of the API key, or for the assigned user when the option "Chores completed in Home Assistant are done by" says so | Deletes chore |
 
 ### Services
 
@@ -233,6 +293,18 @@ Execute (complete) a chore.
 
 After execution, the chores sensor is force-refreshed.
 
+#### `grocy.reschedule_chore`
+
+Move the next execution of a chore to another time, as "Reschedule next execution" on the Grocy page does.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `chore_id` | int | Yes | Grocy chore ID |
+| `rescheduled_date` | datetime | No | New time of the next execution, in Home Assistant local time. Omit it to remove the rescheduling |
+| `assigned_to` | int | No | Grocy user ID for the rescheduled execution |
+
+After the change, the chores sensor is force-refreshed.
+
 ### Test Coverage
 
 | Test File | Test Function | What It Validates |
@@ -240,15 +312,21 @@ After execution, the chores sensor is force-refreshed.
 | tests/test_entities.py | `test_sensor_chores_counts` | Chores sensor counts correctly |
 | tests/test_entities.py | `test_binary_sensor_overdue_chores` | Overdue chores binary sensor detects overdue |
 | tests/test_services.py | `test_execute_chore_service_triggers_refresh` | Execute chore calls API and refreshes entity |
+| tests/test_services.py | `test_reschedule_chore_service_uses_home_assistant_time` | A time without a zone is Home Assistant local time, and the chores refresh |
+| tests/test_services.py | `test_reschedule_chore_service_without_time_removes_it` | No time removes the rescheduling |
 | tests/test_services.py | `test_execute_chore_empty_done_by` | Empty done_by is converted to None |
 | tests/test_services.py | `test_dispatcher_routes_execute_chore` | Dispatcher routes execute_chore correctly |
 | tests/test_todo.py | `test_todo_item_from_chore` | Chore converts to todo item |
 | tests/test_todo.py | `test_todo_item_from_chore_date_only` | Date-only chore handled correctly |
+| tests/test_todo.py | `test_remove_completed_items_keeps_items_not_due_yet` | Clear completed keeps chores, tasks and batteries that are due later |
 | tests/test_todo.py | `test_async_create_todo_item_chore` | Creating chore todo sets period_type=manually |
 | tests/test_todo.py | `test_async_update_todo_item_complete_chore` | Completing chore todo executes chore |
+| tests/test_todo.py | `test_complete_chore_done_by_follows_the_option` | The chore is logged for the API key owner or the assigned user |
 | tests/test_todo.py | `test_async_update_todo_item_chore_needs_action_raises` | Uncompleting chore raises NotImplementedError |
 | tests/test_grocy_data.py | `test_async_update_chores` | Chores data fetching with details |
 | tests/test_grocy_data.py | `test_async_update_overdue_chores` | Overdue chores filtering with query |
+| tests/test_grocy_data.py | `test_overdue_filters_use_the_grocy_server_clock` | Overdue filters use the Grocy server clock, read once |
+| tests/test_grocy_data.py | `test_unknown_server_zone_name_uses_the_offset` | An unknown server zone name falls back to the UTC offset |
 
 ---
 
@@ -379,12 +457,13 @@ Requires Grocy feature flag: `FEATURE_FLAG_RECIPES`
 | Entity ID | State | Attributes | Icon |
 |-----------|-------|------------|------|
 | `sensor.grocy_meal_plan` | Number of upcoming meals | `count`, `meals` (list) | mdi:silverware-variant |
+| `sensor.grocy_recipes` | Number of available recipes | `count`, `recipes` (list) | mdi:book-open-variant |
 
 #### Todo Lists
 
 | Entity ID | Supports | Update behavior | Delete behavior |
 |-----------|----------|----------------|-----------------|
-| `todo.grocy_meal_plan` | UPDATE, DELETE | Marking complete **consumes the recipe** (removes ingredients from stock) and deletes the meal plan entry | Deletes meal plan entry |
+| `todo.grocy_meal_plan` | UPDATE, DELETE | Marking complete **consumes** the entry as the Grocy meal plan page does (a recipe with the servings of the entry, a product with its amount, a note nothing) and marks it done. The entry stays in Grocy. Unchecking marks it not done | Deletes meal plan entry |
 
 **Note:** Meal plan todo items cannot be created through Home Assistant. Use the Grocy UI to plan meals.
 
@@ -407,10 +486,18 @@ Consume a recipe (deduct all ingredients from stock).
 | tests/test_services.py | `test_dispatcher_routes_consume_recipe` | Dispatcher routes consume_recipe |
 | tests/test_todo.py | `test_todo_item_from_meal_plan_item` | Meal plan item converts to todo |
 | tests/test_todo.py | `test_todo_item_from_meal_plan_item_wrapper` | MealPlanItemWrapper converts to todo |
-| tests/test_todo.py | `test_async_update_todo_item_complete_meal_plan` | Completing meal plan consumes recipe and deletes entry |
-| tests/test_todo.py | `test_async_update_todo_item_meal_plan_needs_action_raises` | Uncompleting meal plan raises NotImplementedError |
+| tests/test_todo.py | `test_todo_item_from_meal_plan_product_entry` | A product entry shows the amount, unit and product name |
+| tests/test_helpers.py | `test_meal_plan_item_wrapper_uses_the_product_picture` | A product entry without a recipe gets the product picture |
+| tests/test_todo.py | `test_complete_meal_plan_recipe_consumes_the_meal_plan_recipe` | Completing a recipe entry consumes its meal plan recipe and marks it done |
+| tests/test_todo.py | `test_complete_meal_plan_product_consumes_its_amount` | Completing a product entry consumes its amount and marks it done |
+| tests/test_todo.py | `test_complete_meal_plan_note_only_marks_it_done` | Completing a note only marks it done |
+| tests/test_todo.py | `test_uncomplete_meal_plan_marks_it_not_done` | Unchecking an entry marks it not done |
+| tests/test_todo.py | `test_complete_meal_plan_without_meal_plan_recipe_raises` | A missing meal plan recipe gives a clear error |
+| tests/test_todo.py | `test_meal_plan_item_shows_done_state_and_note` | Done entries show as completed; notes show their text |
+| tests/test_entities.py | `test_sensor_recipes_counts` | Recipes sensor counts correctly |
 | tests/test_grocy_data.py | `test_async_update_meal_plan_sorts_by_day` | Meal plan sorted by date, filters from yesterday |
 | tests/test_grocy_data.py | `test_async_update_meal_plan_empty` | Empty meal plan handled |
+| tests/test_grocy_data.py | `test_async_update_recipes` | Recipes data fetching and wrapping with fulfillment |
 | tests/test_helpers.py | `test_meal_plan_item_wrapper_generates_picture_url` | Wrapper generates correct picture URL |
 | tests/test_helpers.py | `test_meal_plan_item_wrapper_handles_missing_picture` | Wrapper handles None picture |
 
@@ -452,18 +539,21 @@ Manually trigger a calendar sync. No parameters.
 | tests/test_calendar.py | `test_utc_event_converted_to_local_when_fix_disabled` | Proper UTC-to-local conversion when fix disabled |
 | tests/test_calendar.py | `test_all_day_event_single_day` | Single-day all-day event handling |
 | tests/test_calendar.py | `test_all_day_event_multi_day` | Multi-day event spanning |
-| tests/test_calendar.py | `test_all_day_event_no_end_date` | All-day event without end date defaults to end of day |
+| tests/test_calendar.py | `test_all_day_event_no_end_date` | All-day event without end date lasts one day |
 | tests/test_calendar.py | `test_event_without_end_time_defaults_to_one_hour` | Timed event without end defaults to 1 hour |
 | tests/test_calendar.py | `test_multiple_events_sorted_by_start_time` | Events sorted chronologically |
 | tests/test_calendar.py | `test_event_property_returns_next_event` | Next upcoming event returned correctly |
 | tests/test_calendar.py | `test_event_property_returns_none_when_no_events` | Empty calendar returns None |
-| tests/test_calendar.py | `test_http_error_handling` | HTTP errors handled gracefully |
+| tests/test_calendar.py | `test_http_error_handling` | An HTTP error keeps the events of the last good fetch |
+| tests/test_calendar.py | `test_failed_sync_keeps_events_and_retries` | A failed sync keeps the events and is not counted as done |
+| tests/test_calendar.py | `test_get_events_returns_event_in_progress` | Events in progress and all-day events of today are returned |
 | tests/test_calendar.py | `test_daylight_saving_time_transition` | DST transition handling |
 | tests/test_calendar.py | `test_different_timezone_pacific` | US/Pacific timezone validation |
 | tests/test_calendar.py | `test_fix_timezone_defaults_to_true` | Default timezone fix setting |
 | tests/test_calendar.py | `test_fix_timezone_can_be_disabled` | Explicit disable option |
 | tests/test_calendar.py | `test_sync_interval_default` | Default 5-minute sync interval |
 | tests/test_calendar.py | `test_sync_interval_custom` | Custom sync interval |
+| tests/test_calendar.py | `test_sync_interval_below_one_minute_is_raised_to_one` | A saved interval of 0 or less is raised to 1 minute |
 | tests/test_services.py | `test_sync_calendar_service_calls_calendar_update` | Sync service triggers calendar update |
 | tests/test_services.py | `test_sync_calendar_service_handles_no_calendar_entity` | Missing calendar entity handled gracefully |
 | tests/test_services.py | `test_dispatcher_routes_sync_calendar` | Dispatcher routes sync_calendar |
@@ -478,19 +568,27 @@ Proxies product and recipe images from Grocy through Home Assistant. This allows
 
 `/api/grocy/{picture_type}/{filename}`
 
-- `picture_type`: `productpictures` or `recipepictures`
-- `filename`: Base64-encoded filename from Grocy
-- Optional query parameter: `width` (default: 400)
+- `picture_type`: `productpictures` or `recipepictures`. Other file groups answer 404.
+- `filename`: the file name from Grocy, as base64 of its UTF-8 bytes. A value that is not a plain file name answers 404.
+- Optional query parameter: `width` (default: 400, maximum: 2000)
 - No authentication required
+- The view reads the Grocy URL, API key and `verify_ssl` of the entry on each request, so changes apply without a restart.
+- A Grocy error answers 404, and a connection error answers 502.
 
 ### Test Coverage
 
 | Test File | Test Function | What It Validates |
 |-----------|---------------|-------------------|
-| tests/test_grocy_data.py | `test_async_setup_endpoint_registers_view` | Endpoint registration |
-| tests/test_grocy_data.py | `test_async_setup_endpoint_with_path` | URL path handling for subpath installations |
+| tests/test_grocy_data.py | `test_async_setup_endpoint_registers_view` | The view is registered by `async_setup`, so once per run, also after a reload |
 | tests/test_grocy_data.py | `test_picture_view_get_proxies_request` | Image proxying with correct headers |
-| tests/test_grocy_data.py | `test_picture_view_uses_default_width` | Default width=400 |
+| tests/test_grocy_data.py | `test_picture_view_uses_path_and_default_width` | URL path for subpath installations and default width 400 |
+| tests/test_grocy_data.py | `test_picture_view_reads_the_current_entry` | A changed URL or API key applies without a restart |
+| tests/test_grocy_data.py | `test_picture_view_uses_verify_ssl` | The proxy honours verify_ssl |
+| tests/test_grocy_data.py | `test_picture_view_rejects_other_groups_and_names` | Only picture groups and plain file names are served |
+| tests/test_grocy_data.py | `test_picture_view_without_loaded_entry_is_not_found` | No loaded entry answers 404 |
+| tests/test_grocy_data.py | `test_picture_view_reads_width_safely` | A bad width gives the default or the limit |
+| tests/test_grocy_data.py | `test_picture_view_maps_grocy_errors` | Grocy errors answer 404, connection errors 502 |
+| tests/test_grocy_data.py | `test_recipe_picture_url_encodes_utf8` | Picture names are encoded as UTF-8; unroutable names give no URL |
 | tests/test_grocy_data.py | `test_picture_view_requires_no_auth` | No authentication required |
 | tests/test_grocy_data.py | `test_picture_view_url_pattern` | URL pattern contains expected placeholders |
 
@@ -554,8 +652,9 @@ Integration setup, reconfiguration, reauthentication, and feature detection.
 
 ### Configuration Flow
 
-- **Initial setup**: URL, API Key, Port, Verify SSL, Calendar Sync Interval, Fix Timezone
-- **Reconfigure**: Change any setting after setup (triggers integration reload)
+- **Initial setup**: URL, API Key, Port, Verify SSL (stored in `ConfigEntry.data`)
+- **Options** ("Configure"): Calendar Sync Interval, Fix Timezone, who completes chores (stored in `ConfigEntry.options`, the integration reloads)
+- **Reconfigure**: Change the connection settings after setup (triggers integration reload)
 - **Reauthenticate**: Update API key when it expires or changes
 - **Single instance**: Only one Grocy integration per Home Assistant instance
 
@@ -592,12 +691,21 @@ All entities (except calendar) are updated every 30 seconds via the data coordin
 | tests/test_config_flow.py | `test_reauth_step_shows_confirm_form` | Reauth form display |
 | tests/test_config_flow.py | `test_reauth_confirm_updates_entry` | Successful reauth |
 | tests/test_config_flow.py | `test_reauth_confirm_handles_error` | Error during reauth |
-| tests/test_init.py | `test_async_setup_entry_initializes_integration` | Full setup flow: coordinator, services, proxy, platforms |
+| tests/test_config_flow.py | `test_url_with_password_is_logged_only_at_debug` | A URL with a password goes to the log only at DEBUG |
+| tests/test_config_flow.py | `test_calendar_sync_interval_must_be_at_least_one_minute` | The form accepts a calendar sync interval of 1 minute or more |
+| tests/test_config_flow.py | `test_chore_done_by_defaults_to_the_api_key_owner` | New entries log chores for the API key owner |
+| tests/test_config_flow.py | `test_user_flow_recovers_from_an_error` | Through the flow manager: form, an error, then the entry is created |
+| tests/test_config_flow.py | `test_options_flow_starts_from_the_entry` | The options form has only the options, with the stored values |
+| tests/test_config_flow.py | `test_options_flow_saves_options_and_reloads` | Options go to `ConfigEntry.options`, data stays, HA reloads |
+| tests/test_config_flow.py | `test_migrate_entry_v2_2_moves_options` | Migration 2.3 moves the options from data to options and drops the old copy |
+| tests/test_init.py | `test_async_setup_entry_initializes_integration` | Setup: first refresh, coordinator in `runtime_data`, platforms |
 | tests/test_init.py | `test_async_setup_entry_raises_not_ready` | Connection failure raises ConfigEntryNotReady |
 | tests/test_init.py | `test_async_setup_entry_raises_not_ready_on_timeout` | Timeout raises ConfigEntryNotReady |
 | tests/test_init.py | `test_async_setup_entry_raises_not_ready_on_os_error` | OS error raises ConfigEntryNotReady |
-| tests/test_init.py | `test_async_unload_entry_cleans_up` | Unload cleans up data and services |
-| tests/test_init.py | `test_async_unload_entry_platform_failure` | Partial cleanup on platform failure |
+| tests/test_init.py | `test_async_setup_entry_maps_grocy_errors` | Grocy 401 or 403 at setup starts re-authentication; other errors retry |
+| tests/test_init.py | `test_async_unload_entry_unloads_platforms` | Unload unloads the platforms and returns their result |
+| tests/test_init.py | `test_async_setup_registers_actions_and_picture_view` | `async_setup` registers the actions and the picture view once per run |
+| tests/test_init.py | `test_entities_are_named_by_translations` | Entity names come from the translations; entity IDs stay `sensor.grocy_chores` and so on |
 | tests/test_init.py | `test_available_entities_all_features` | All features enabled creates all entities |
 | tests/test_init.py | `test_available_entities_stock_only` | Stock-only creates stock entities |
 | tests/test_init.py | `test_available_entities_tasks_only` | Tasks-only creates task entities |
@@ -622,23 +730,17 @@ These tests validate infrastructure shared across all features.
 | tests/test_entities.py | `test_binary_sensor_exists_fn` | All binary sensor descriptions have correct exists_fn |
 | tests/test_entities.py | `test_coordinator_data_setitem_getitem` | CoordinatorData dict-like access |
 | tests/test_entities.py | `test_coordinator_data_defaults_to_none` | CoordinatorData defaults to None |
-| tests/test_todo.py | `test_calculate_days_until_none_returns_zero` | Days calculation handles None |
-| tests/test_todo.py | `test_calculate_days_until_date_only_future` | Future date calculation |
-| tests/test_todo.py | `test_calculate_days_until_date_only_past` | Past date calculation |
-| tests/test_todo.py | `test_calculate_days_until_datetime` | Datetime calculation |
-| tests/test_todo.py | `test_calculate_days_until_datetime_date_only` | Datetime as date calculation |
-| tests/test_todo.py | `test_calculate_item_status_overdue` | Overdue status mapping |
-| tests/test_todo.py | `test_calculate_item_status_future` | Future status mapping |
+| tests/test_entities.py | `test_list_attributes_are_not_recorded` | The recorder skips the list attributes and keeps the count |
 | tests/test_todo.py | `test_todo_item_raises_for_unknown_type` | Unknown type raises NotImplementedError |
 | tests/test_todo.py | `test_get_grocy_item_finds_by_id` | Item lookup by ID |
 | tests/test_todo.py | `test_get_grocy_item_finds_meal_plan_wrapper` | MealPlanItemWrapper lookup |
+| tests/test_todo.py | `test_get_grocy_item_removed_in_grocy_raises_clear_error` | An item removed in Grocy gives a clear error |
 | tests/test_todo.py | `test_todo_items_none_data` | None data returns empty list |
 | tests/test_todo.py | `test_todo_exists_fn_checks_available_entities` | Todo exists_fn validation |
 | tests/test_todo.py | `test_async_create_todo_item_unsupported_raises` | Unsupported create raises error |
-| tests/test_services.py | `test_async_setup_services_registers_all_services` | All 13 services registered |
-| tests/test_services.py | `test_async_setup_services_skips_if_already_registered` | No duplicate registration |
-| tests/test_services.py | `test_async_unload_services_removes_all` | All services removed on unload |
-| tests/test_services.py | `test_async_unload_services_noop_if_not_registered` | Graceful no-op if not registered |
+| tests/test_services.py | `test_async_setup_services_registers_all_services` | All actions registered; `scan_barcode` can return a response |
+| tests/test_services.py | `test_action_without_loaded_entry_raises` | An action with no loaded entry raises `ServiceValidationError` |
+| tests/test_services.py | `test_action_uses_the_current_coordinator` | After a reload, actions use the new coordinator |
 | tests/test_services.py | `test_async_force_update_entity_updates_matching_entity` | Force update targets correct entity |
 | tests/test_services.py | `test_async_force_update_entity_ignores_missing` | Force update handles missing entity |
 | tests/test_grocy_data.py | `test_async_update_data_dispatches_to_correct_method` | Data dispatch routing |

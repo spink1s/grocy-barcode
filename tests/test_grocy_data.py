@@ -1,4 +1,5 @@
-"""GrocyData API interface tests.
+"""
+GrocyData API interface tests.
 
 Features: stock_management, shopping_list, chore_management, task_management,
           battery_tracking, meal_planning, image_proxy, cross_cutting
@@ -10,9 +11,10 @@ from __future__ import annotations
 import datetime as dt
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
-from aiohttp import hdrs
+from aiohttp import ClientError, hdrs, web
 
 from custom_components.grocy.const import (
     ATTR_BATTERIES,
@@ -25,18 +27,22 @@ from custom_components.grocy.const import (
     ATTR_OVERDUE_CHORES,
     ATTR_OVERDUE_PRODUCTS,
     ATTR_OVERDUE_TASKS,
+    ATTR_RECIPES,
     ATTR_SHOPPING_LIST,
     ATTR_STOCK,
     ATTR_TASKS,
     CONF_API_KEY,
     CONF_PORT,
     CONF_URL,
+    CONF_VERIFY_SSL,
+    DOMAIN,
 )
 from custom_components.grocy.grocy_data import (
     GrocyData,
     GrocyPictureView,
     async_setup_endpoint_for_image_proxy,
 )
+from custom_components.grocy.helpers import recipe_picture_url
 from tests.factories import (
     DummyBattery,
     DummyChore,
@@ -53,7 +59,16 @@ def grocy_data(hass, mock_grocy) -> GrocyData:
         return func(*args)
 
     hass.async_add_executor_job = AsyncMock(side_effect=immediate_executor)
-    return GrocyData(hass, mock_grocy)
+    mock_grocy.system.time.return_value = _server_time("UTC", hours=0)
+    return GrocyData(hass, mock_grocy, "https://exemple.com")
+
+
+def _server_time(zone: str, hours: int) -> SimpleNamespace:
+    """Build the system.time() answer of a Grocy server."""
+    now = dt.datetime(2026, 10, 21, 12, 0, tzinfo=dt.UTC)
+    return SimpleNamespace(
+        timezone=zone, time_utc=now, time_local=now + dt.timedelta(hours=hours)
+    )
 
 
 # ─── async_update_data dispatch ───────────────────────────────────────────────
@@ -89,7 +104,8 @@ async def test_async_update_stock_returns_products(grocy_data) -> None:
     grocy_data.api.stock.current.return_value = [product]
     result = await grocy_data.async_update_stock()
     assert len(result) == 1
-    grocy_data.api.stock.current.assert_called_once()
+    # The stock unit of each product is in the sensor attributes (#291).
+    grocy_data.api.stock.current.assert_called_once_with(include_units=True)
 
 
 @pytest.mark.feature("stock_management")
@@ -132,6 +148,44 @@ async def test_async_update_overdue_chores(grocy_data) -> None:
     filters = call_args.kwargs["query_filters"]
     assert len(filters) == 1
     assert "next_estimated_execution_time<" in filters[0]
+
+
+@pytest.mark.feature("chore_management")
+@pytest.mark.asyncio
+async def test_overdue_filters_use_the_grocy_server_clock(grocy_data) -> None:
+    """Grocy stores due times in its own time zone, not in the HA one (#83)."""
+    zone = ZoneInfo("Pacific/Kiritimati")  # UTC+14, so the day differs from UTC
+    grocy_data.api.system.time.return_value = _server_time(zone.key, hours=14)
+    grocy_data.api.tasks.list.return_value = []
+    grocy_data.api.chores.list.return_value = []
+
+    before = dt.datetime.now(zone).replace(tzinfo=None)
+    await grocy_data.async_update_overdue_tasks()
+    await grocy_data.async_update_overdue_chores()
+    after = dt.datetime.now(zone).replace(tzinfo=None)
+
+    task_filter = grocy_data.api.tasks.list.call_args.kwargs["query_filters"][0]
+    assert task_filter in {f"due_date<{before.date()}", f"due_date<{after.date()}"}
+    chore_filter = grocy_data.api.chores.list.call_args.kwargs["query_filters"][0]
+    sent = dt.datetime.fromisoformat(chore_filter.split("<")[1])
+    assert before <= sent <= after
+    # The zone is read once, not at each update.
+    grocy_data.api.system.time.assert_called_once()
+
+
+@pytest.mark.feature("chore_management")
+@pytest.mark.asyncio
+async def test_unknown_server_zone_name_uses_the_offset(grocy_data) -> None:
+    """A zone name that zoneinfo does not know falls back to the UTC offset (#83)."""
+    grocy_data.api.system.time.return_value = _server_time("Not/AZone", hours=14)
+    grocy_data.api.chores.list.return_value = []
+
+    await grocy_data.async_update_overdue_chores()
+
+    chore_filter = grocy_data.api.chores.list.call_args.kwargs["query_filters"][0]
+    sent = dt.datetime.fromisoformat(chore_filter.split("<")[1])
+    expected = dt.datetime.now(dt.UTC).replace(tzinfo=None) + dt.timedelta(hours=14)
+    assert abs(sent - expected) < dt.timedelta(minutes=1)
 
 
 # ─── async_update_tasks ──────────────────────────────────────────────────────
@@ -186,12 +240,44 @@ async def test_async_update_shopping_list(grocy_data) -> None:
 @pytest.mark.feature("stock_management")
 @pytest.mark.asyncio
 async def test_async_update_expiring_products(grocy_data) -> None:
-    """Verify expiring products falls back to default when due_soon_days is unset."""
+    """Verify Grocy's own default window is used when due_soon_days is unset."""
     product = DummyProduct()
     grocy_data.api.stock.due_products.return_value = [product]
     result = await grocy_data.async_update_expiring_products()
     assert result == [product]
-    grocy_data.api.stock.due_products.assert_called_once_with(get_details=True)
+    grocy_data.api.stock.due_products.assert_called_once_with(
+        get_details=True, due_soon_days=None
+    )
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_async_update_expiring_products_uses_due_soon_days(grocy_data) -> None:
+    """Verify due_soon_days is passed to the API when configured."""
+    grocy_data.due_soon_days = 7
+    grocy_data.api.stock.due_products.return_value = []
+
+    result = await grocy_data.async_update_expiring_products()
+
+    assert result == []
+    grocy_data.api.stock.due_products.assert_called_once_with(
+        get_details=True, due_soon_days=7
+    )
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_async_update_expiring_products_due_soon_days_zero(grocy_data) -> None:
+    """Zero is a real window, not an "unset" sentinel, and must be forwarded."""
+    grocy_data.due_soon_days = 0
+    grocy_data.api.stock.due_products.return_value = []
+
+    result = await grocy_data.async_update_expiring_products()
+
+    assert result == []
+    grocy_data.api.stock.due_products.assert_called_once_with(
+        get_details=True, due_soon_days=0
+    )
 
 
 @pytest.mark.feature("stock_management")
@@ -421,119 +507,218 @@ async def test_async_get_config_due_soon_days_handles_invalid_value(
     assert grocy_data.due_soon_days is None
 
 
-# ─── async_setup_endpoint_for_image_proxy ─────────────────────────────────────
+# ─── image proxy ──────────────────────────────────────────────────────────────
+
+PICTURE = "Y29va2llcy5qcGc="  # base64 of "cookies.jpg"
+
+
+def _proxy_hass(**data) -> SimpleNamespace:
+    """Return a hass with a loaded entry, as the picture view sees it."""
+    entry_data = {
+        CONF_URL: "https://grocy.local",
+        CONF_API_KEY: "key-1",
+        CONF_PORT: 9192,
+        CONF_VERIFY_SSL: False,
+        **data,
+    }
+    return _hass_with_entries(SimpleNamespace(data=entry_data))
+
+
+def _hass_with_entries(*entries) -> SimpleNamespace:
+    """Return a hass whose loaded Grocy entries are the given ones."""
+
+    def async_loaded_entries(domain: str) -> list:
+        assert domain == DOMAIN
+        return list(entries)
+
+    return SimpleNamespace(
+        config_entries=SimpleNamespace(async_loaded_entries=async_loaded_entries)
+    )
+
+
+def _picture_session(status=200, body=b"img", headers=None) -> MagicMock:
+    resp = MagicMock()
+    resp.status = status
+    resp.headers = headers or {}
+    resp.read = AsyncMock(return_value=body)
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=resp)
+    context.__aexit__ = AsyncMock(return_value=False)
+    session = MagicMock()
+    session.get.return_value = context
+    return session
+
+
+async def _get_picture(
+    hass, picture_type="productpictures", filename=PICTURE, query=None, session=None
+):
+    session = session or _picture_session()
+    with patch(
+        "custom_components.grocy.grocy_data.async_get_clientsession",
+        return_value=session,
+    ) as get_session:
+        response = await GrocyPictureView(hass).get(
+            SimpleNamespace(query=query or {}), picture_type, filename
+        )
+    return response, session, get_session
 
 
 @pytest.mark.feature("image_proxy")
 @pytest.mark.asyncio
 async def test_async_setup_endpoint_registers_view(hass) -> None:
-    """Verify endpoint registration."""
-    config_data = {
-        CONF_URL: "https://demo.grocy.info",
-        CONF_API_KEY: "test-key",
-        CONF_PORT: 9192,
-    }
+    """The view is registered by async_setup, so once per run (#72)."""
     hass.http = MagicMock()
 
-    with patch(
-        "custom_components.grocy.grocy_data.async_get_clientsession"
-    ) as mock_session:
-        mock_session.return_value = MagicMock()
-        await async_setup_endpoint_for_image_proxy(hass, config_data)
+    async_setup_endpoint_for_image_proxy(hass)
 
     hass.http.register_view.assert_called_once()
-    view = hass.http.register_view.call_args[0][0]
-    assert isinstance(view, GrocyPictureView)
-
-
-@pytest.mark.feature("image_proxy")
-@pytest.mark.asyncio
-async def test_async_setup_endpoint_with_path(hass) -> None:
-    """Verify URL path handling for subpath installations."""
-    config_data = {
-        CONF_URL: "https://demo.grocy.info/grocy",
-        CONF_API_KEY: "test-key",
-        CONF_PORT: 443,
-    }
-    hass.http = MagicMock()
-
-    with patch(
-        "custom_components.grocy.grocy_data.async_get_clientsession"
-    ) as mock_session:
-        mock_session.return_value = MagicMock()
-        await async_setup_endpoint_for_image_proxy(hass, config_data)
-
-    view = hass.http.register_view.call_args[0][0]
-    assert "grocy" in view._base_url
-
-
-# ─── GrocyPictureView ────────────────────────────────────────────────────────
+    assert isinstance(hass.http.register_view.call_args[0][0], GrocyPictureView)
 
 
 @pytest.mark.feature("image_proxy")
 @pytest.mark.asyncio
 async def test_picture_view_get_proxies_request() -> None:
     """Verify image proxying with correct headers."""
-    mock_session = MagicMock()
-    response_body = b"\x89PNG\r\n"
-    mock_resp = MagicMock()
-    mock_resp.headers = {
-        hdrs.CONTENT_TYPE: "image/png",
-        hdrs.CONTENT_LENGTH: str(len(response_body)),
-        "X-Custom-Header": "should-be-excluded",
-    }
-    mock_resp.read = AsyncMock(return_value=response_body)
-    mock_resp.raise_for_status = MagicMock()
+    body = b"\x89PNG\r\n"
+    session = _picture_session(
+        body=body,
+        headers={
+            hdrs.CONTENT_TYPE: "image/png",
+            hdrs.CONTENT_LENGTH: str(len(body)),
+            "X-Custom-Header": "should-be-excluded",
+        },
+    )
 
-    mock_context = MagicMock()
-    mock_context.__aenter__ = AsyncMock(return_value=mock_resp)
-    mock_context.__aexit__ = AsyncMock(return_value=False)
-    mock_session.get.return_value = mock_context
+    response, _, _ = await _get_picture(
+        _proxy_hass(), query={"width": "200"}, session=session
+    )
 
-    view = GrocyPictureView(mock_session, "https://grocy.local:9192", "api-key-123")
-
-    request = MagicMock()
-    request.query = {"width": "200"}
-
-    response = await view.get(request, "productpictures", "abc123")
-
-    mock_session.get.assert_called_once()
-    call_url = mock_session.get.call_args[0][0]
-    assert "/api/files/productpictures/abc123" in call_url
-    assert "best_fit_width=200" in call_url
-
-    call_headers = mock_session.get.call_args[1]["headers"]
-    assert call_headers["GROCY-API-KEY"] == "api-key-123"
-
-    assert response.body == response_body
+    call_url = session.get.call_args[0][0]
+    assert call_url == (
+        f"https://grocy.local:9192/api/files/productpictures/{PICTURE}"
+        "?force_serve_as=picture&best_fit_width=200"
+    )
+    assert session.get.call_args[1]["headers"]["GROCY-API-KEY"] == "key-1"
+    assert response.body == body
     assert hdrs.CONTENT_TYPE in response.headers
     assert "X-Custom-Header" not in response.headers
 
 
 @pytest.mark.feature("image_proxy")
 @pytest.mark.asyncio
-async def test_picture_view_uses_default_width() -> None:
-    """Verify default width=400."""
-    mock_session = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.headers = {}
-    mock_resp.read = AsyncMock(return_value=b"img")
-    mock_resp.raise_for_status = MagicMock()
+async def test_picture_view_uses_path_and_default_width() -> None:
+    """Verify URL path handling for subpath installations and width 400."""
+    hass = _proxy_hass(**{CONF_URL: "https://grocy.local/grocy", CONF_PORT: 443})
 
-    mock_context = MagicMock()
-    mock_context.__aenter__ = AsyncMock(return_value=mock_resp)
-    mock_context.__aexit__ = AsyncMock(return_value=False)
-    mock_session.get.return_value = mock_context
+    _, session, _ = await _get_picture(hass, "recipepictures")
 
-    view = GrocyPictureView(mock_session, "https://grocy.local:9192", "key")
+    assert session.get.call_args[0][0].startswith(
+        "https://grocy.local:443/grocy/api/files/recipepictures/"
+    )
+    assert session.get.call_args[0][0].endswith("best_fit_width=400")
 
-    request = MagicMock()
-    request.query = {}
 
-    await view.get(request, "recipepictures", "xyz")
+@pytest.mark.feature("image_proxy")
+@pytest.mark.asyncio
+async def test_picture_view_reads_the_current_entry() -> None:
+    """A changed URL or API key applies without a restart (#72)."""
+    hass = _proxy_hass()
+    await _get_picture(hass)
 
-    call_url = mock_session.get.call_args[0][0]
-    assert "best_fit_width=400" in call_url
+    entry = hass.config_entries.async_loaded_entries(DOMAIN)[0]
+    entry.data = {
+        **entry.data,
+        CONF_URL: "https://new-grocy.local",
+        CONF_API_KEY: "key-2",
+    }
+    _, session, _ = await _get_picture(hass)
+
+    assert session.get.call_args[0][0].startswith("https://new-grocy.local:9192/")
+    assert session.get.call_args[1]["headers"]["GROCY-API-KEY"] == "key-2"
+
+
+@pytest.mark.feature("image_proxy")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verify_ssl", [True, False])
+async def test_picture_view_uses_verify_ssl(verify_ssl) -> None:
+    """The proxy honours verify_ssl, as the calendar does (#73)."""
+    _, _, get_session = await _get_picture(_proxy_hass(**{CONF_VERIFY_SSL: verify_ssl}))
+
+    assert get_session.call_args.kwargs["verify_ssl"] is verify_ssl
+
+
+@pytest.mark.feature("image_proxy")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("picture_type", "filename"),
+    [
+        ("userfiles", PICTURE),
+        ("equipmentmanuals", PICTURE),
+        ("productpictures", "..%2F..%2Fapi%2Fobjects"),
+        ("productpictures", "not base64!"),
+        ("productpictures", "YS9iLmpwZw=="),  # base64 of "a/b.jpg"
+    ],
+)
+async def test_picture_view_rejects_other_groups_and_names(
+    picture_type, filename
+) -> None:
+    """Only pictures can be read, and only by a plain file name."""
+    session = _picture_session()
+
+    with pytest.raises(web.HTTPNotFound):
+        await _get_picture(_proxy_hass(), picture_type, filename, session=session)
+
+    session.get.assert_not_called()
+
+
+@pytest.mark.feature("image_proxy")
+@pytest.mark.asyncio
+async def test_picture_view_without_loaded_entry_is_not_found() -> None:
+    """After the entry is unloaded, the view answers 404."""
+    with pytest.raises(web.HTTPNotFound):
+        await _get_picture(_hass_with_entries())
+
+
+@pytest.mark.feature("image_proxy")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("width", "expected"), [("foo", 400), ("99999", 2000), ("-5", 1)]
+)
+async def test_picture_view_reads_width_safely(width, expected) -> None:
+    """A bad width gives the default or the limit, not an error."""
+    _, session, _ = await _get_picture(_proxy_hass(), query={"width": width})
+
+    assert session.get.call_args[0][0].endswith(f"best_fit_width={expected}")
+
+
+@pytest.mark.feature("image_proxy")
+@pytest.mark.asyncio
+async def test_picture_view_maps_grocy_errors() -> None:
+    """A Grocy 404 is a 404; a connection error is a 502, not a traceback."""
+    with pytest.raises(web.HTTPNotFound):
+        await _get_picture(_proxy_hass(), session=_picture_session(status=404))
+
+    for error in (ClientError(), TimeoutError()):
+        session = MagicMock()
+        session.get.side_effect = error
+        with pytest.raises(web.HTTPBadGateway):
+            await _get_picture(_proxy_hass(), session=session)
+
+
+@pytest.mark.feature("image_proxy")
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("pizza.jpg", "/api/grocy/recipepictures/cGl6emEuanBn"),
+        ("борщ.jpg", "/api/grocy/recipepictures/0LHQvtGA0YkuanBn"),
+        ("Käsespätzle.jpg", "/api/grocy/recipepictures/S8Okc2VzcMOkdHpsZS5qcGc="),
+        ("проверка-ü 1.txt", None),  # base64 contains "/", Grocy cannot route it
+        (None, None),
+    ],
+)
+def test_recipe_picture_url_encodes_utf8(name, expected) -> None:
+    """Non-ASCII picture names no longer crash the attributes (#74)."""
+    assert recipe_picture_url(name) == expected
 
 
 @pytest.mark.feature("image_proxy")
@@ -552,11 +737,59 @@ def test_picture_view_url_pattern() -> None:
 # ─── All entity keys are mapped ──────────────────────────────────────────────
 
 
+# ─── async_update_recipes ───────────────────────────────────────────────
+
+
+@pytest.mark.feature("meal_planning")
+@pytest.mark.asyncio
+async def test_async_update_recipes(grocy_data) -> None:
+    """Verify recipe data fetching and wrapping."""
+    from grocy.data_models.generic import EntityType
+    from grocy.grocy_api_client import RecipeFulfillmentResponse
+
+    recipe_dict = {
+        "id": 1,
+        "name": "Pizza",
+        "description": "Tasty",
+        "picture_file_name": "pizza.jpg",
+        "type": "normal",
+    }
+    grocy_data.api.generic.list.return_value = [recipe_dict]
+
+    fulfillment_response = RecipeFulfillmentResponse(
+        recipe_id=1,
+        need_fulfilled=True,
+        need_fulfilled_with_shopping_list=False,
+    )
+    grocy_data.api.recipes.all_fulfillment.return_value = [fulfillment_response]
+
+    result = await grocy_data.async_update_recipes()
+
+    assert len(result) == 1
+    wrapped = result[0]
+    assert wrapped.recipe == recipe_dict
+    assert wrapped.all_ingredients_in_stock is True
+    assert wrapped.picture_url == "/api/grocy/recipepictures/cGl6emEuanBn"
+    assert wrapped.as_dict() == {
+        "id": 1,
+        "name": "Pizza",
+        "description": "Tasty",
+        "picture_file_name": "pizza.jpg",
+        "all_ingredients_in_stock": True,
+        "picture_url": "/api/grocy/recipepictures/cGl6emEuanBn",
+        "type": "normal",
+        "url": "https://exemple.com/recipes?recipe=1#fullscreen",
+    }
+
+    grocy_data.api.generic.list.assert_called_once_with(EntityType.RECIPES)
+    grocy_data.api.recipes.all_fulfillment.assert_called_once()
+
+
 @pytest.mark.feature("cross_cutting")
 def test_all_entity_keys_have_update_methods(hass, mock_grocy) -> None:
-    """Verify all 13 entity keys mapped to update methods."""
+    """Verify all 14 entity keys mapped to update methods."""
     hass.async_add_executor_job = AsyncMock()
-    data = GrocyData(hass, mock_grocy)
+    data = GrocyData(hass, mock_grocy, "https://exemple.com")
     expected_keys = {
         ATTR_STOCK,
         ATTR_CHORES,
@@ -571,5 +804,6 @@ def test_all_entity_keys_have_update_methods(hass, mock_grocy) -> None:
         ATTR_OVERDUE_TASKS,
         ATTR_BATTERIES,
         ATTR_OVERDUE_BATTERIES,
+        ATTR_RECIPES,
     }
     assert set(data.entity_update_method.keys()) == expected_keys

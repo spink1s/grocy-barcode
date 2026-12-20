@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import base64
 import logging
-from datetime import datetime, timedelta
+from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone, tzinfo
+from http import HTTPStatus
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from aiohttp import hdrs, web
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from aiohttp import ClientError, hdrs, web
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.http import HomeAssistantView
 
 from grocy import Grocy
 from grocy.data_models.battery import Battery
 from grocy.data_models.chore import Chore
-from grocy.data_models.product import Product
-from grocy.grocy_api_client import CurrentVolatileStockResponse
+from grocy.data_models.generic import EntityType
 
 from .const import (
     ATTR_BATTERIES,
@@ -28,14 +31,17 @@ from .const import (
     ATTR_OVERDUE_CHORES,
     ATTR_OVERDUE_PRODUCTS,
     ATTR_OVERDUE_TASKS,
+    ATTR_RECIPES,
     ATTR_SHOPPING_LIST,
     ATTR_STOCK,
     ATTR_TASKS,
     CONF_API_KEY,
     CONF_PORT,
     CONF_URL,
+    CONF_VERIFY_SSL,
+    DOMAIN,
 )
-from .helpers import MealPlanItemWrapper, extract_base_url_and_path
+from .helpers import MealPlanItemWrapper, RecipeWrapper, extract_base_url_and_path
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,7 +49,7 @@ _LOGGER = logging.getLogger(__name__)
 class GrocyData:
     """Handles communication and gets the data."""
 
-    def __init__(self, hass: HomeAssistant, api: Grocy) -> None:
+    def __init__(self, hass: HomeAssistant, api: Grocy, grocy_url: str) -> None:
         """Initialize Grocy data."""
         self.hass = hass
         self.api = api
@@ -62,7 +68,27 @@ class GrocyData:
             ATTR_OVERDUE_TASKS: self.async_update_overdue_tasks,
             ATTR_BATTERIES: self.async_update_batteries,
             ATTR_OVERDUE_BATTERIES: self.async_update_overdue_batteries,
+            ATTR_RECIPES: self.async_update_recipes,
         }
+        self._grocy_url = grocy_url
+        self._server_zone: tzinfo | None = None
+
+    def _server_now(self) -> datetime:
+        """
+        Return the current time on the Grocy server clock, as a naive datetime.
+
+        Grocy stores due times in server local time, which can differ from the
+        Home Assistant time zone (#83). The zone is read once from Grocy, so
+        call this from the executor.
+        """
+        if self._server_zone is None:
+            server_time = self.api.system.time()
+            try:
+                self._server_zone = ZoneInfo(server_time.timezone)
+            except ZoneInfoNotFoundError, ValueError:
+                offset = server_time.time_local - server_time.time_utc
+                self._server_zone = timezone(offset)
+        return datetime.now(self._server_zone).replace(tzinfo=None)
 
     async def async_update_data(self, entity_key):
         """Update data."""
@@ -73,7 +99,7 @@ class GrocyData:
         """Update stock data."""
 
         def wrapper():
-            return self.api.stock.current()
+            return self.api.stock.current(include_units=True)
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -87,9 +113,9 @@ class GrocyData:
 
     async def async_update_overdue_chores(self):
         """Update overdue chores data."""
-        query_filter = [f"next_estimated_execution_time<{datetime.now()}"]
 
         def wrapper():
+            query_filter = [f"next_estimated_execution_time<{self._server_now()}"]
             return self.api.chores.list(get_details=True, query_filters=query_filter)
 
         return await self.hass.async_add_executor_job(wrapper)
@@ -124,7 +150,7 @@ class GrocyData:
                             key,
                         )
                         break
-                    except (TypeError, ValueError):
+                    except TypeError, ValueError:
                         _LOGGER.debug(
                             "Ignoring invalid due soon setting value for key %s: %r",
                             key,
@@ -142,15 +168,15 @@ class GrocyData:
 
     async def async_update_overdue_tasks(self):
         """Update overdue tasks data."""
-        and_query_filter = [
-            f"due_date<{datetime.now().date()}",
-            # It's not possible to pass an empty value to Grocy
-            # so use a regex that matches non-empty values
-            # to exclude empty str due_date.
-            r"due_date§.*\S.*",
-        ]
 
         def wrapper():
+            and_query_filter = [
+                f"due_date<{self._server_now().date()}",
+                # It's not possible to pass an empty value to Grocy
+                # so use a regex that matches non-empty values
+                # to exclude empty str due_date.
+                r"due_date§.*\S.*",
+            ]
             return self.api.tasks.list(query_filters=and_query_filter)
 
         return await self.hass.async_add_executor_job(wrapper)
@@ -167,34 +193,16 @@ class GrocyData:
         """Update expiring products data."""
 
         def wrapper():
-            if self.due_soon_days is not None:
-                # Pass the Grocy-configured due_soon_days to the API.
-                # Without this, the API defaults to 5 days regardless of the
-                # STOCK_DUE_SOON_DAYS system setting.
-                api_client = self.api._api_client
-                _LOGGER.debug(
-                    "Fetching expiring products from stock/volatile with due_soon_days=%s",
-                    self.due_soon_days,
-                )
-                raw = api_client._do_get_request(
-                    f"stock/volatile?due_soon_days={self.due_soon_days}"
-                )
-                if not raw:
-                    _LOGGER.debug("stock/volatile returned empty payload")
-                    return []
-                volatile = CurrentVolatileStockResponse(**raw)
-                _LOGGER.debug(
-                    "stock/volatile due_products count=%s",
-                    len(volatile.due_products or []),
-                )
-                products = [
-                    Product.from_stock_response(r)
-                    for r in (volatile.due_products or [])
-                ]
-                for item in products:
-                    item.get_details(api_client)
-                return products
-            return self.api.stock.due_products(get_details=True)
+            # Pass the Grocy-configured due_soon_days through. Without it the
+            # API defaults to 5 days regardless of the STOCK_DUE_SOON_DAYS
+            # system setting.
+            _LOGGER.debug(
+                "Fetching expiring products with due_soon_days=%s",
+                self.due_soon_days,
+            )
+            return self.api.stock.due_products(
+                get_details=True, due_soon_days=self.due_soon_days
+            )
 
         return await self.hass.async_add_executor_job(wrapper)
 
@@ -224,12 +232,12 @@ class GrocyData:
 
     async def async_update_meal_plan(self):
         """Update meal plan data."""
-        # The >= condition is broken before Grocy 3.3.1.
-        # So use > to maintain backward compatibility.
-        yesterday = datetime.now() - timedelta(1)
-        query_filter = [f"day>{yesterday.date()}"]
 
         def wrapper():
+            # The >= condition is broken before Grocy 3.3.1.
+            # So use > to maintain backward compatibility.
+            yesterday = self._server_now() - timedelta(1)
+            query_filter = [f"day>{yesterday.date()}"]
             meal_plan = self.api.meal_plan.items(
                 get_details=True, query_filters=query_filter
             )
@@ -250,63 +258,122 @@ class GrocyData:
         """Update overdue batteries."""
 
         def wrapper():
-            filter_query = [f"next_estimated_charge_time<{datetime.now()}"]
+            filter_query = [f"next_estimated_charge_time<{self._server_now()}"]
             return self.api.batteries.list(filter_query, get_details=True)
 
         return await self.hass.async_add_executor_job(wrapper)
 
+    async def async_update_recipes(self) -> list[RecipeWrapper]:
+        """Update recipes data."""
 
-async def async_setup_endpoint_for_image_proxy(
-    hass: HomeAssistant, config_entry: ConfigEntry
-):
-    """Do setup and register the image api for grocy images with HA."""
-    session = async_get_clientsession(hass)
+        def wrapper() -> list[RecipeWrapper]:
+            recipes = self.api.generic.list(EntityType.RECIPES) or []
+            fulfillment = self.api.recipes.all_fulfillment() or []
 
-    url = config_entry.get(CONF_URL) or ""
-    (grocy_base_url, grocy_path) = extract_base_url_and_path(url)
-    api_key = config_entry.get(CONF_API_KEY)
-    port_number = config_entry.get(CONF_PORT)
-    if grocy_path:
-        grocy_full_url = f"{grocy_base_url}:{port_number}/{grocy_path}"
-    else:
-        grocy_full_url = f"{grocy_base_url}:{port_number}"
+            fulfillment_map = {f.recipe_id: f.need_fulfilled for f in fulfillment}
 
-    _LOGGER.debug("Generated image api url to grocy: '%s'", grocy_full_url)
-    hass.http.register_view(GrocyPictureView(session, grocy_full_url, api_key))
+            wrapped_recipes = []
+            for r in recipes:
+                recipe_id = r.get("id")
+                need_fulfilled = fulfillment_map.get(recipe_id, False)
+                recipe_wrapper = RecipeWrapper(r, need_fulfilled, self._grocy_url)
+                if recipe_wrapper.recipe["type"] == "normal":
+                    wrapped_recipes.append(recipe_wrapper)
+            return wrapped_recipes
+
+        return await self.hass.async_add_executor_job(wrapper)
+
+
+# Only the picture groups that the integration links to. Other groups, for
+# example userfiles, must not be readable through this view without a login.
+PICTURE_GROUPS = frozenset({"recipepictures", "productpictures"})
+DEFAULT_PICTURE_WIDTH = 400
+MAX_PICTURE_WIDTH = 2000
+_FORWARDED_HEADERS = (
+    hdrs.CACHE_CONTROL,
+    hdrs.CONTENT_DISPOSITION,
+    hdrs.CONTENT_LENGTH,
+    hdrs.CONTENT_TYPE,
+    hdrs.CONTENT_ENCODING,
+)
+
+
+@callback
+def async_setup_endpoint_for_image_proxy(hass: HomeAssistant) -> None:
+    """
+    Register the picture proxy view. Call it once, from ``async_setup``.
+
+    Home Assistant cannot remove a view, and a second registration never
+    answers (#72). The view reads the settings of the entry on each request.
+    """
+    hass.http.register_view(GrocyPictureView(hass))
+
+
+def _grocy_base_url(data: Mapping[str, Any]) -> str:
+    """Return the Grocy URL with port and path from the entry data."""
+    (base_url, path) = extract_base_url_and_path(data.get(CONF_URL) or "")
+    port = data.get(CONF_PORT)
+    return f"{base_url}:{port}/{path}" if path else f"{base_url}:{port}"
+
+
+def _is_file_name(encoded: str) -> bool:
+    """Return True if the value is base64 of a file name without a path."""
+    try:
+        name = base64.b64decode(encoded, validate=True).decode("utf-8")
+    except ValueError:  # also binascii.Error and UnicodeDecodeError
+        return False
+    return bool(name) and "/" not in name and "\\" not in name
+
+
+def _picture_width(raw: str | None) -> int:
+    """Return the requested picture width, or the default for a bad value."""
+    try:
+        width = int(raw) if raw is not None else DEFAULT_PICTURE_WIDTH
+    except ValueError:
+        return DEFAULT_PICTURE_WIDTH
+    return min(max(width, 1), MAX_PICTURE_WIDTH)
 
 
 class GrocyPictureView(HomeAssistantView):
-    """View to render pictures from grocy without auth."""
+    """Proxy Grocy pictures, so that dashboards can show them without the API key."""
 
     requires_auth = False
     url = "/api/grocy/{picture_type}/{filename}"
     name = "api:grocy:picture"
 
-    def __init__(self, session, base_url, api_key) -> None:
-        self._session = session
-        self._base_url = base_url
-        self._api_key = api_key
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
 
     async def get(self, request, picture_type: str, filename: str) -> web.Response:
         """GET request for the image."""
-        width = request.query.get("width", 400)
-        url = f"{self._base_url}/api/files/{picture_type}/{filename}"
-        url = f"{url}?force_serve_as=picture&best_fit_width={int(width)}"
-        headers = {"GROCY-API-KEY": self._api_key, "accept": "*/*"}
+        entries = self._hass.config_entries.async_loaded_entries(DOMAIN)
+        if (
+            not entries
+            or picture_type not in PICTURE_GROUPS
+            or not _is_file_name(filename)
+        ):
+            raise web.HTTPNotFound
 
-        async with self._session.get(url, headers=headers) as resp:
-            resp.raise_for_status()
+        # Read the settings now, so that a changed URL or API key applies at once.
+        data = entries[0].data
+        width = _picture_width(request.query.get("width"))
+        url = f"{_grocy_base_url(data)}/api/files/{picture_type}/{filename}"
+        url = f"{url}?force_serve_as=picture&best_fit_width={width}"
+        headers = {"GROCY-API-KEY": data[CONF_API_KEY], "accept": "*/*"}
+        session = async_get_clientsession(
+            self._hass, verify_ssl=data.get(CONF_VERIFY_SSL, False)
+        )
 
-            response_headers = {}
-            for name, value in resp.headers.items():
-                if name in (
-                    hdrs.CACHE_CONTROL,
-                    hdrs.CONTENT_DISPOSITION,
-                    hdrs.CONTENT_LENGTH,
-                    hdrs.CONTENT_TYPE,
-                    hdrs.CONTENT_ENCODING,
-                ):
-                    response_headers[name] = value
-
-            body = await resp.read()
-            return web.Response(body=body, headers=response_headers)
+        try:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status != HTTPStatus.OK:
+                    raise web.HTTPNotFound
+                response_headers = {
+                    name: value
+                    for name, value in resp.headers.items()
+                    if name in _FORWARDED_HEADERS
+                }
+                body = await resp.read()
+        except (ClientError, TimeoutError) as error:
+            raise web.HTTPBadGateway from error
+        return web.Response(body=body, headers=response_headers)

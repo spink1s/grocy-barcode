@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import datetime
+import datetime as dt
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,11 +16,13 @@ from homeassistant.components.todo import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityDescription
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from grocy.data_models.battery import Battery
 from grocy.data_models.chore import Chore
+from grocy.data_models.generic import EntityType
 from grocy.data_models.meal_items import MealPlanItem
 from grocy.data_models.product import Product, ShoppingListProduct
 from grocy.data_models.task import Task
@@ -32,9 +34,14 @@ from .const import (
     ATTR_SHOPPING_LIST,
     ATTR_STOCK,
     ATTR_TASKS,
-    DOMAIN,
+    CHORE_DONE_BY_ASSIGNED_USER,
+    CONF_CHORE_DONE_BY,
 )
-from .coordinator import GrocyCoordinatorData, GrocyDataUpdateCoordinator
+from .coordinator import (
+    GrocyConfigEntry,
+    GrocyCoordinatorData,
+    GrocyDataUpdateCoordinator,
+)
 from .entity import GrocyEntity
 from .helpers import MealPlanItemWrapper
 from .services import (
@@ -57,6 +64,7 @@ from .services import (
     async_execute_chore_service,
     async_mark_shopping_list_item_done,
     async_track_battery_service,
+    async_update_generic_service,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -64,16 +72,15 @@ _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    config_entry: GrocyConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ):
     """Do setup todo platform."""
-    coordinator: GrocyDataUpdateCoordinator = hass.data[DOMAIN]
+    coordinator = config_entry.runtime_data
     entities = []
     for description in TODOS:
         if description.exists_fn(coordinator.available_entities):
             entity = GrocyTodoListEntity(coordinator, description, config_entry)
-            coordinator.entities.append(entity)
             entities.append(entity)
         else:
             _LOGGER.debug(
@@ -82,6 +89,7 @@ async def async_setup_entry(
             )
 
     async_add_entities(entities, True)
+    coordinator.entities.extend(entities)
 
 
 @dataclass
@@ -96,60 +104,69 @@ class GrocyTodoListEntityDescription(EntityDescription):
 TODOS: tuple[GrocyTodoListEntityDescription, ...] = (
     GrocyTodoListEntityDescription(
         key=ATTR_BATTERIES,
-        name="Grocy batteries",
+        translation_key=ATTR_BATTERIES,
         icon="mdi:battery",
         exists_fn=lambda entities: ATTR_BATTERIES in entities,
     ),
     GrocyTodoListEntityDescription(
         key=ATTR_CHORES,
-        name="Grocy chores",
+        translation_key=ATTR_CHORES,
         icon="mdi:broom",
         exists_fn=lambda entities: ATTR_CHORES in entities,
     ),
     GrocyTodoListEntityDescription(
         key=ATTR_MEAL_PLAN,
-        name="Grocy meal plan",
+        translation_key=ATTR_MEAL_PLAN,
         icon="mdi:silverware-variant",
         exists_fn=lambda entities: ATTR_MEAL_PLAN in entities,
     ),
     GrocyTodoListEntityDescription(
         key=ATTR_SHOPPING_LIST,
-        name="Grocy shopping list",
+        translation_key=ATTR_SHOPPING_LIST,
         icon="mdi:cart-outline",
         exists_fn=lambda entities: ATTR_SHOPPING_LIST in entities,
     ),
     GrocyTodoListEntityDescription(
         key=ATTR_STOCK,
-        name="Grocy stock",
+        translation_key=ATTR_STOCK,
         icon="mdi:fridge-outline",
         exists_fn=lambda entities: ATTR_STOCK in entities,
     ),
     GrocyTodoListEntityDescription(
         key=ATTR_TASKS,
-        name="Grocy tasks",
+        translation_key=ATTR_TASKS,
         icon="mdi:checkbox-marked-circle-outline",
         exists_fn=lambda entities: ATTR_TASKS in entities,
     ),
 )
 
 
-def _calculate_days_until(
-    due: datetime.datetime | datetime.date | None, date_only: bool = False
-) -> int:
-    return (
-        (
-            (due.date() if isinstance(due, datetime.datetime) else due)
-            - datetime.date.today()
-            if date_only
-            else due - datetime.datetime.now()
-        ).days
-        if due
-        else 0
-    )
+def _amount_text(amount: float | None, product: Product | None) -> str:
+    """
+    Return an amount of a product, for example "200 ml Cream" or "2x Milk".
+
+    Grocy keeps shopping list and meal plan amounts in the stock unit of the
+    product, so the stock unit is the correct unit to show with them.
+    """
+    amount = amount or 0
+    amount_text = f"{amount:.2f}".rstrip("0").rstrip(".")
+    if product is None:
+        return f"{amount_text}x Unknown product"
+    unit = product.quantity_unit_stock
+    if unit is None:
+        return f"{amount_text}x {product.name}"
+    unit_name = unit.name if amount == 1 else unit.name_plural or unit.name
+    return f"{amount_text} {unit_name} {product.name}"
 
 
-def _calculate_item_status(daysUntilDue: int):
-    return TodoItemStatus.NEEDS_ACTION if daysUntilDue < 1 else TodoItemStatus.COMPLETED
+def _meal_plan_summary(meal_plan: MealPlanItem) -> str:
+    """Return the text of a meal plan entry: the recipe, product or note."""
+    recipe = meal_plan.recipe
+    if recipe and recipe.name:
+        return recipe.name
+    if meal_plan.product is not None:
+        return _amount_text(meal_plan.product_amount, meal_plan.product)
+    return meal_plan.note or "Unknown recipe"
 
 
 class GrocyTodoItem(TodoItem):
@@ -167,43 +184,62 @@ class GrocyTodoItem(TodoItem):
     ):
         if isinstance(item, Chore):
             due = item.next_estimated_execution_time
-            days_until = _calculate_days_until(due, item.track_date_only)
             super().__init__(
                 uid=item.id.__str__(),
                 summary=item.name,
                 due=due,
-                status=_calculate_item_status(days_until),
+                status=TodoItemStatus.NEEDS_ACTION,
                 description=item.description or None,
             )
         elif isinstance(item, Battery):
             due = item.next_estimated_charge_time
-            days_until = _calculate_days_until(due, True)
             super().__init__(
                 uid=item.id.__str__(),
                 summary=item.name,
                 due=due,
-                status=_calculate_item_status(days_until),
+                status=TodoItemStatus.NEEDS_ACTION,
                 description=item.description or None,
             )
         elif isinstance(item, MealPlanItem):
             due = item.day
-            days_until = _calculate_days_until(due, True)
+            recipe = getattr(item, "recipe", None)
+            summary = _meal_plan_summary(item)
+            description = (
+                recipe.description
+                if (recipe and getattr(recipe, "description", None))
+                else None
+            )
             super().__init__(
                 uid=item.id.__str__(),
-                summary=item.recipe.name,
+                summary=summary,
                 due=due,
-                status=_calculate_item_status(days_until),
-                description=item.recipe.description or None,
+                status=(
+                    TodoItemStatus.COMPLETED
+                    if getattr(item, "done", False)
+                    else TodoItemStatus.NEEDS_ACTION
+                ),
+                description=description,
             )
         elif isinstance(item, MealPlanItemWrapper):
             due = item.meal_plan.day
-            days_until = _calculate_days_until(due, True)
+            mp = item.meal_plan
+            recipe = getattr(mp, "recipe", None)
+            summary = _meal_plan_summary(mp)
+            description = (
+                recipe.description
+                if (recipe and getattr(recipe, "description", None))
+                else None
+            )
             super().__init__(
-                uid=item.meal_plan.id.__str__(),
-                summary=item.meal_plan.recipe.name,
+                uid=mp.id.__str__(),
+                summary=summary,
                 due=due,
-                status=_calculate_item_status(days_until),
-                description=item.meal_plan.recipe.description or None,
+                status=(
+                    TodoItemStatus.COMPLETED
+                    if getattr(mp, "done", False)
+                    else TodoItemStatus.NEEDS_ACTION
+                ),
+                description=description,
             )
         elif isinstance(item, Product):
             super().__init__(
@@ -215,11 +251,9 @@ class GrocyTodoItem(TodoItem):
                 description=None,
             )
         elif isinstance(item, ShoppingListProduct):
-            amount = item.amount or 0
-            product_name = item.product.name if item.product else "Unknown product"
             super().__init__(
                 uid=item.id.__str__(),
-                summary=f"{amount:.2f}x {product_name}",
+                summary=_amount_text(item.amount, item.product),
                 due=None,
                 status=TodoItemStatus.COMPLETED
                 if item.done
@@ -228,12 +262,11 @@ class GrocyTodoItem(TodoItem):
             )
         elif isinstance(item, Task):
             due = item.due_date
-            days_until = _calculate_days_until(due, True)
             super().__init__(
                 uid=item.id.__str__(),
                 summary=item.name,
                 due=due,
-                status=_calculate_item_status(days_until),
+                status=TodoItemStatus.NEEDS_ACTION,
                 description=item.description or None,
             )
         else:
@@ -255,26 +288,72 @@ class GrocyTodoListEntity(GrocyEntity, TodoListEntity):
         )
         if description.key in [ATTR_BATTERIES, ATTR_CHORES, ATTR_TASKS]:
             self._attr_supported_features |= TodoListEntityFeature.CREATE_TODO_ITEM
-        if description.key in []:
-            self._attr_supported_features |= (
-                TodoListEntityFeature.SET_DESCRIPTION_ON_ITEM
-            )
-        if description.key in []:
-            self._attr_supported_features |= TodoListEntityFeature.SET_DUE_DATE_ON_ITEM
-        if description.key in []:
-            self._attr_supported_features |= (
-                TodoListEntityFeature.SET_DUE_DATETIME_ON_ITEM
-            )
+        # SET_DESCRIPTION_ON_ITEM, SET_DUE_DATE_ON_ITEM and
+        # SET_DUE_DATETIME_ON_ITEM are deliberately not advertised:
+        # async_update_todo_item only handles status changes, so offering the
+        # edit affordances in the UI would surface fields we cannot write back.
         super().__init__(coordinator, description, config_entry)
 
     def _get_grocy_item(self, item_id: str):
-        entity_data = self.coordinator.data[self.entity_description.key]
-        return [
-            item
-            for item in entity_data
-            if (item.id if hasattr(item, "id") else item.meal_plan.id).__str__()
-            == item_id
-        ][0] or None
+        entity_data = self.coordinator.data[self.entity_description.key] or []
+        item = next(
+            (
+                item
+                for item in entity_data
+                if str(item.id if hasattr(item, "id") else item.meal_plan.id) == item_id
+            ),
+            None,
+        )
+        if item is None:
+            raise HomeAssistantError(
+                f"Grocy item {item_id} is not in the last data from Grocy. "
+                "It was probably removed in Grocy. Wait for the next update."
+            )
+        return item
+
+    async def _async_consume_meal_plan_entry(self, meal_plan: MealPlanItem) -> None:
+        """
+        Consume a meal plan entry from stock, as the Grocy meal plan page does.
+
+        A recipe entry consumes the copy of the recipe that Grocy makes for the
+        entry ("YYYY-MM-DD#<entry id>"), which has the servings of the entry. A
+        product entry consumes its amount. A note consumes nothing.
+        """
+        if meal_plan.recipe_id:
+            name = f"{meal_plan.day.isoformat()}#{meal_plan.id}"
+            shadow_recipes = await self.hass.async_add_executor_job(
+                self.coordinator.grocy_api.generic.list,
+                EntityType.RECIPES,
+                [f"name={name}"],
+            )
+            if not shadow_recipes:
+                msg = f"Grocy has no meal plan recipe {name}"
+                raise HomeAssistantError(msg)
+            await async_consume_recipe_service(
+                self.hass,
+                self.coordinator,
+                {SERVICE_RECIPE_ID: shadow_recipes[0]["id"]},
+            )
+        elif meal_plan.product_id:
+            await async_consume_product_service(
+                self.hass,
+                self.coordinator,
+                {
+                    SERVICE_PRODUCT_ID: meal_plan.product_id,
+                    SERVICE_AMOUNT: meal_plan.product_amount,
+                },
+            )
+
+    def _chore_done_by(self, chore_id: str) -> int | None:
+        """
+        Return the Grocy user to log the chore for.
+
+        None lets Grocy use the owner of the API key.
+        """
+        option = self.coordinator.config_entry.options.get(CONF_CHORE_DONE_BY)
+        if option != CHORE_DONE_BY_ASSIGNED_USER:
+            return None
+        return self._get_grocy_item(chore_id).next_execution_assigned_to_user_id
 
     @property
     def todo_items(self) -> list[TodoItem] | None:
@@ -328,7 +407,7 @@ class GrocyTodoListEntity(GrocyEntity, TodoListEntity):
                     SERVICE_DATA: {
                         "name": item.summary,
                         "description": item.description,
-                        "due_date": (item.due or datetime.date.today()).isoformat(),
+                        "due_date": (item.due or dt.date.today()).isoformat(),
                     },
                 },
             )
@@ -352,32 +431,31 @@ class GrocyTodoListEntity(GrocyEntity, TodoListEntity):
             if item.status == TodoItemStatus.COMPLETED:
                 data: dict[str, Any] = {
                     SERVICE_CHORE_ID: item.uid,
-                    SERVICE_DONE_BY: 1,
                     SERVICE_SKIPPED: False,
                 }
+                done_by = self._chore_done_by(item.uid)
+                if done_by is not None:
+                    data[SERVICE_DONE_BY] = done_by
                 await async_execute_chore_service(self.hass, self.coordinator, data)
             else:
                 # I Probably need to cache the chore completion, so that I can undo it...
                 raise NotImplementedError(self.entity_description.key)
         elif self.entity_description.key == ATTR_MEAL_PLAN:
-            if item.status == TodoItemStatus.COMPLETED:
-                grocy_item = self._get_grocy_item(item.uid)
-                await async_consume_recipe_service(
-                    self.hass,
-                    self.coordinator,
-                    {SERVICE_RECIPE_ID: grocy_item.meal_plan.recipe.id},
-                )
-                await async_delete_generic_service(
-                    self.hass,
-                    self.coordinator,
-                    {
-                        SERVICE_ENTITY_TYPE: "meal_plan",
-                        SERVICE_OBJECT_ID: item.uid,
-                    },
-                )
-            else:
-                # I Probably need to cache the chore completion, so that I can undo it...
-                raise NotImplementedError(self.entity_description.key)
+            # As on the Grocy meal plan page: consume, then mark the entry done.
+            # The entry stays in Grocy (#77).
+            meal_plan = self._get_grocy_item(item.uid).meal_plan
+            done = item.status == TodoItemStatus.COMPLETED
+            if done:
+                await self._async_consume_meal_plan_entry(meal_plan)
+            await async_update_generic_service(
+                self.hass,
+                self.coordinator,
+                {
+                    SERVICE_ENTITY_TYPE: "meal_plan",
+                    SERVICE_OBJECT_ID: item.uid,
+                    SERVICE_DATA: {"done": int(done)},
+                },
+            )
         elif self.entity_description.key == ATTR_SHOPPING_LIST:
             await async_mark_shopping_list_item_done(
                 self.hass,

@@ -14,6 +14,8 @@ features:
         functions:
           - test_sensor_native_value_counts_entities
           - test_sensor_extra_state_attributes_are_json_safe
+          - test_sensor_stock_attributes_include_picture_url
+          - test_sensor_stock_attributes_picture_url_none_without_picture
           - test_sensor_native_value_defaults_to_zero
           - test_sensor_extra_state_attributes_none_data
           - test_binary_sensor_reports_on_state
@@ -27,8 +29,23 @@ features:
       - file: tests/test_services.py
         functions:
           - test_add_product_service_converts_price
-          - test_add_product_service_defaults_price_zero
+          - test_inventory_product_service
+          - test_inventory_product_service_only_amount
+          - test_inventory_product_schema_rejects_a_negative_amount
+          - test_scan_barcode_lookup_changes_no_stock
+          - test_scan_barcode_add_returns_the_new_amount
+          - test_scan_barcode_add_with_price_and_date
+          - test_scan_barcode_consume_and_open
+          - test_scan_barcode_unknown_barcode
+          - test_scan_barcode_grocy_refuses_the_change
+          - test_scan_barcode_schema_rejects_bad_data
+          - test_scan_barcode_action_returns_the_product
+          - test_add_product_service_empty_price_sends_no_price
           - test_add_product_service_no_price_key
+          - test_add_product_service_passes_best_before_date
+          - test_add_product_service_no_best_before_date
+          - test_add_product_schema_coerces_best_before_date
+          - test_add_product_schema_rejects_bad_best_before_date
           - test_open_product_service_uses_defaults
           - test_open_product_with_substitution
           - test_consume_product_service_handles_transaction_type
@@ -49,7 +66,7 @@ features:
           - test_async_update_stock_empty
           - test_async_update_expiring_products
           - test_async_update_expiring_products_uses_due_soon_days
-          - test_async_update_expiring_products_due_soon_days_none_response
+          - test_async_update_expiring_products_due_soon_days_zero
           - test_async_update_expired_products
           - test_async_update_overdue_products
           - test_async_update_missing_products
@@ -58,6 +75,12 @@ features:
           - test_async_get_config_stores_due_soon_days_from_dict_payload
           - test_async_get_config_due_soon_days_defaults_to_none
           - test_async_get_config_due_soon_days_handles_invalid_value
+      - file: tests/test_helpers.py
+        functions:
+          - test_product_picture_url_points_at_the_product_pictures_group
+          - test_product_picture_url_without_a_picture
+          - test_product_to_dict_adds_the_picture_url
+          - test_product_to_dict_without_a_picture
 
   shopping_list:
     name: Shopping List
@@ -83,6 +106,9 @@ features:
           - test_todo_item_from_shopping_list_product_done
           - test_todo_item_from_shopping_list_product_no_product
           - test_todo_item_from_shopping_list_product_string_done_flag
+          - test_todo_item_from_shopping_list_product_with_stock_unit
+          - test_todo_item_from_shopping_list_product_empty_note
+          - test_remove_completed_items_removes_done_shopping_list_items
           - test_async_update_todo_item_complete_shopping_list
           - test_async_update_todo_item_uncomplete_shopping_list
       - file: tests/test_grocy_data.py
@@ -100,19 +126,25 @@ features:
       - file: tests/test_services.py
         functions:
           - test_execute_chore_service_triggers_refresh
+          - test_reschedule_chore_service_uses_home_assistant_time
+          - test_reschedule_chore_service_without_time_removes_it
           - test_execute_chore_empty_done_by
           - test_dispatcher_routes_execute_chore
       - file: tests/test_todo.py
         functions:
           - test_todo_item_from_chore
           - test_todo_item_from_chore_date_only
+          - test_remove_completed_items_keeps_items_not_due_yet
           - test_async_create_todo_item_chore
           - test_async_update_todo_item_complete_chore
+          - test_complete_chore_done_by_follows_the_option
           - test_async_update_todo_item_chore_needs_action_raises
       - file: tests/test_grocy_data.py
         functions:
           - test_async_update_chores
           - test_async_update_overdue_chores
+          - test_overdue_filters_use_the_grocy_server_clock
+          - test_unknown_server_zone_name_uses_the_offset
 
   task_management:
     name: Task Management
@@ -173,6 +205,7 @@ features:
       - file: tests/test_entities.py
         functions:
           - test_sensor_meal_plan_counts
+          - test_sensor_recipes_counts
       - file: tests/test_services.py
         functions:
           - test_consume_recipe_service
@@ -180,17 +213,27 @@ features:
       - file: tests/test_todo.py
         functions:
           - test_todo_item_from_meal_plan_item
+          - test_todo_item_from_meal_plan_product_entry
           - test_todo_item_from_meal_plan_item_wrapper
-          - test_async_update_todo_item_complete_meal_plan
-          - test_async_update_todo_item_meal_plan_needs_action_raises
+          - test_todo_item_from_meal_plan_item_missing_recipe
+          - test_todo_item_from_meal_plan_item_any_type
+          - test_complete_meal_plan_recipe_consumes_the_meal_plan_recipe
+          - test_complete_meal_plan_product_consumes_its_amount
+          - test_complete_meal_plan_note_only_marks_it_done
+          - test_uncomplete_meal_plan_marks_it_not_done
+          - test_complete_meal_plan_without_meal_plan_recipe_raises
+          - test_meal_plan_item_shows_done_state_and_note
       - file: tests/test_grocy_data.py
         functions:
           - test_async_update_meal_plan_sorts_by_day
           - test_async_update_meal_plan_empty
+          - test_async_update_recipes
       - file: tests/test_helpers.py
         functions:
           - test_meal_plan_item_wrapper_generates_picture_url
+          - test_meal_plan_item_wrapper_uses_the_product_picture
           - test_meal_plan_item_wrapper_handles_missing_picture
+          - test_meal_plan_item_wrapper_serializes_every_type
 
   calendar:
     name: Calendar
@@ -209,12 +252,17 @@ features:
           - test_event_property_returns_next_event
           - test_event_property_returns_none_when_no_events
           - test_http_error_handling
+          - test_failed_sync_keeps_events_and_retries
+          - test_get_events_returns_event_in_progress
+          - test_ical_fetch_sends_api_key_and_verify_ssl
+          - test_ical_fetch_verifies_ssl_when_configured
           - test_daylight_saving_time_transition
           - test_different_timezone_pacific
           - test_fix_timezone_defaults_to_true
           - test_fix_timezone_can_be_disabled
           - test_sync_interval_default
           - test_sync_interval_custom
+          - test_sync_interval_below_one_minute_is_raised_to_one
       - file: tests/test_services.py
         functions:
           - test_sync_calendar_service_calls_calendar_update
@@ -228,9 +276,15 @@ features:
       - file: tests/test_grocy_data.py
         functions:
           - test_async_setup_endpoint_registers_view
-          - test_async_setup_endpoint_with_path
           - test_picture_view_get_proxies_request
-          - test_picture_view_uses_default_width
+          - test_picture_view_uses_path_and_default_width
+          - test_picture_view_reads_the_current_entry
+          - test_picture_view_uses_verify_ssl
+          - test_picture_view_rejects_other_groups_and_names
+          - test_picture_view_without_loaded_entry_is_not_found
+          - test_picture_view_reads_width_safely
+          - test_picture_view_maps_grocy_errors
+          - test_recipe_picture_url_encodes_utf8
           - test_picture_view_requires_no_auth
           - test_picture_view_url_pattern
 
@@ -268,14 +322,31 @@ features:
           - test_reauth_step_shows_confirm_form
           - test_reauth_confirm_updates_entry
           - test_reauth_confirm_handles_error
+          - test_migrate_entry_v1_adds_calendar_defaults
+          - test_migrate_entry_v2_3_is_left_alone
+          - test_migrate_entry_v2_1_moves_port_from_url
+          - test_migrate_entry_v2_2_moves_options
+          - test_user_step_moves_port_from_url
+          - test_url_with_password_is_logged_only_at_debug
+          - test_calendar_sync_interval_must_be_at_least_one_minute
+          - test_chore_done_by_defaults_to_the_api_key_owner
+          - test_user_step_maps_each_failure_to_its_message
+          - test_html_error_page_maps_to_cannot_connect
+          - test_user_step_rejects_ingress_url
+          - test_user_step_accepts_normal_subpath
+          - test_options_flow_saves_options_and_reloads
+          - test_user_flow_recovers_from_an_error
+          - test_options_flow_starts_from_the_entry
       - file: tests/test_init.py
         functions:
           - test_async_setup_entry_initializes_integration
           - test_async_setup_entry_raises_not_ready
           - test_async_setup_entry_raises_not_ready_on_timeout
           - test_async_setup_entry_raises_not_ready_on_os_error
-          - test_async_unload_entry_cleans_up
-          - test_async_unload_entry_platform_failure
+          - test_async_setup_entry_maps_grocy_errors
+          - test_async_unload_entry_unloads_platforms
+          - test_async_setup_registers_actions_and_picture_view
+          - test_entities_are_named_by_translations
           - test_available_entities_all_features
           - test_available_entities_stock_only
           - test_available_entities_tasks_only
@@ -292,6 +363,8 @@ features:
           - test_async_update_data_partial_failure_does_not_raise
           - test_async_update_data_raises_update_failed_when_all_fail_with_previous_data
           - test_async_update_data_partial_failure_keeps_previous_data
+          - test_async_update_data_unauthorized_starts_reauth
+          - test_async_update_data_forbidden_stays_an_entity_error
 
 # Cross-cutting tests that validate shared infrastructure.
 # These don't belong to a single feature but are essential.
@@ -305,29 +378,24 @@ cross_cutting:
         - test_binary_sensor_exists_fn
         - test_coordinator_data_setitem_getitem
         - test_coordinator_data_defaults_to_none
+        - test_list_attributes_are_not_recorded
     - file: tests/test_todo.py
       functions:
-        - test_calculate_days_until_none_returns_zero
-        - test_calculate_days_until_date_only_future
-        - test_calculate_days_until_date_only_past
-        - test_calculate_days_until_datetime
-        - test_calculate_days_until_datetime_date_only
-        - test_calculate_item_status_overdue
-        - test_calculate_item_status_future
         - test_todo_item_raises_for_unknown_type
         - test_get_grocy_item_finds_by_id
         - test_get_grocy_item_finds_meal_plan_wrapper
+        - test_get_grocy_item_removed_in_grocy_raises_clear_error
         - test_todo_items_none_data
         - test_todo_exists_fn_checks_available_entities
         - test_async_create_todo_item_unsupported_raises
     - file: tests/test_services.py
       functions:
         - test_async_setup_services_registers_all_services
-        - test_async_setup_services_skips_if_already_registered
-        - test_async_unload_services_removes_all
-        - test_async_unload_services_noop_if_not_registered
+        - test_action_without_loaded_entry_raises
+        - test_action_uses_the_current_coordinator
         - test_async_force_update_entity_updates_matching_entity
         - test_async_force_update_entity_ignores_missing
+        - test_async_force_update_entity_skips_entity_without_hass
     - file: tests/test_grocy_data.py
       functions:
         - test_async_update_data_dispatches_to_correct_method
@@ -337,6 +405,7 @@ cross_cutting:
     - file: tests/test_helpers.py
       functions:
         - test_extract_base_url_and_path_variants
+        - test_split_url_and_port
         - test_model_to_dict_prefers_as_dict
         - test_model_to_dict_falls_back_to_model_dump
         - test_model_to_dict_uses_dunder_dict

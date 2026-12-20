@@ -1,4 +1,5 @@
-"""Tests for the Grocy calendar platform with timezone handling.
+"""
+Tests for the Grocy calendar platform with timezone handling.
 
 Features: calendar
 See: docs/FEATURES.md#7-calendar
@@ -6,16 +7,16 @@ See: docs/FEATURES.md#7-calendar
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from datetime import UTC, date, datetime, timedelta
+from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import icalendar
 import pytest
 from homeassistant.components.calendar import CalendarEvent
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.grocy.calendar import GrocyCalendarEntity
 from custom_components.grocy.const import (
@@ -49,9 +50,11 @@ def _create_mock_session(ical_data: str, status: int = 200) -> MagicMock:
     """Create a properly mocked aiohttp session for calendar tests."""
     mock_response = MagicMock()
     mock_response.status = status
+
     # Use a regular function that returns a coroutine for text()
     async def mock_text():
         return ical_data
+
     mock_response.text = mock_text
 
     session = MagicMock()
@@ -75,8 +78,6 @@ def calendar_config_entry_data_fixture() -> dict[str, object]:
         CONF_API_KEY: "test-token",
         CONF_PORT: 9192,
         CONF_VERIFY_SSL: False,
-        CONF_CALENDAR_SYNC_INTERVAL: 5,
-        CONF_CALENDAR_FIX_TIMEZONE: True,
     }
 
 
@@ -89,6 +90,7 @@ def calendar_config_entry_fixture(
         domain=DOMAIN,
         title="Grocy",
         data=calendar_config_entry_data,
+        options={CONF_CALENDAR_SYNC_INTERVAL: 5, CONF_CALENDAR_FIX_TIMEZONE: True},
         entry_id="test-calendar-entry",
     )
 
@@ -102,7 +104,8 @@ def _create_ical_event(
     uid: str = "test-uid",
     tzid: str | None = None,
 ) -> icalendar.Event:
-    """Create an iCal event for testing.
+    """
+    Create an iCal event for testing.
 
     Args:
         summary: Event summary/title
@@ -163,7 +166,8 @@ class TestCalendarEntityTimezoneFixEnabled:
         mock_coordinator,
         calendar_config_entry,
     ) -> None:
-        """Test that UTC times are treated as local time when fix_timezone=True.
+        """
+        Test that UTC times are treated as local time when fix_timezone=True.
 
         This tests the Grocy addon bug where local times are incorrectly marked as UTC.
         When fix is enabled, a time like 14:00 UTC should be treated as 14:00 local time.
@@ -224,8 +228,8 @@ class TestCalendarEntityTimezoneFixEnabled:
         entity._ical_url = "http://test.local/calendar.ics"
 
         # Create event with naive datetime (no timezone info)
-        event_start_naive = datetime(2026, 2, 15, 14, 0, 0)
-        event_end_naive = datetime(2026, 2, 15, 15, 0, 0)
+        event_start_naive = datetime(2026, 2, 15, 14, 0, 0)  # noqa: DTZ001
+        event_end_naive = datetime(2026, 2, 15, 15, 0, 0)  # noqa: DTZ001
         ical_event = _create_ical_event(
             summary="Naive Event",
             start=event_start_naive,
@@ -271,6 +275,8 @@ class TestCalendarEntityTimezoneFixDisabled:
                 CONF_API_KEY: "test-token",
                 CONF_PORT: 9192,
                 CONF_VERIFY_SSL: False,
+            },
+            options={
                 CONF_CALENDAR_SYNC_INTERVAL: 5,
                 CONF_CALENDAR_FIX_TIMEZONE: False,
             },
@@ -284,7 +290,8 @@ class TestCalendarEntityTimezoneFixDisabled:
         mock_coordinator,
         config_entry_fix_disabled,
     ) -> None:
-        """Test that UTC times are properly converted when fix_timezone=False.
+        """
+        Test that UTC times are properly converted when fix_timezone=False.
 
         This is the correct behavior for Grocy instances that properly send UTC times.
         """
@@ -368,14 +375,10 @@ class TestCalendarEntityAllDayEvents:
         assert len(entity._events) == 1
         event = entity._events[0]
 
-        local_tz = ZoneInfo("Europe/Berlin")
-        # Start should be at beginning of day (00:00:00)
-        expected_start = datetime(2026, 2, 15, 0, 0, 0, tzinfo=local_tz)
-        # End should be at end of day (23:59:59.999999)
-        expected_end = datetime(2026, 2, 15, 23, 59, 59, 999999, tzinfo=local_tz)
-
-        assert event.start == expected_start
-        assert event.end == expected_end
+        # All-day events use date values with an exclusive end, as in iCal (#79).
+        assert event.start == date(2026, 2, 15)
+        assert event.end == date(2026, 2, 16)
+        assert event.all_day
 
     @pytest.mark.asyncio
     async def test_all_day_event_multi_day(
@@ -413,13 +416,9 @@ class TestCalendarEntityAllDayEvents:
         assert len(entity._events) == 1
         event = entity._events[0]
 
-        local_tz = ZoneInfo("Europe/Berlin")
-        expected_start = datetime(2026, 2, 15, 0, 0, 0, tzinfo=local_tz)
-        # End is one day before exclusive end date, at end of day
-        expected_end = datetime(2026, 2, 17, 23, 59, 59, 999999, tzinfo=local_tz)
-
-        assert event.start == expected_start
-        assert event.end == expected_end
+        assert event.start == date(2026, 2, 15)
+        assert event.end == date(2026, 2, 18)  # exclusive: the event ends on Feb 17
+        assert event.all_day
 
     @pytest.mark.asyncio
     async def test_all_day_event_no_end_date(
@@ -428,7 +427,7 @@ class TestCalendarEntityAllDayEvents:
         mock_coordinator,
         calendar_config_entry,
     ) -> None:
-        """Test that an all-day event without end date ends at end of start day."""
+        """Test that an all-day event without end date lasts one day."""
         hass.config.time_zone = "Europe/Berlin"
         dt_util.set_default_time_zone(ZoneInfo("Europe/Berlin"))
 
@@ -456,12 +455,10 @@ class TestCalendarEntityAllDayEvents:
         assert len(entity._events) == 1
         event = entity._events[0]
 
-        local_tz = ZoneInfo("Europe/Berlin")
-        expected_start = datetime(2026, 2, 15, 0, 0, 0, tzinfo=local_tz)
-        expected_end = datetime(2026, 2, 15, 23, 59, 59, 999999, tzinfo=local_tz)
-
-        assert event.start == expected_start
-        assert event.end == expected_end
+        # Grocy sends all-day events without DTEND: they last one day.
+        assert event.start == date(2026, 2, 15)
+        assert event.end == date(2026, 2, 16)
+        assert event.all_day
 
 
 @pytest.mark.feature("calendar")
@@ -580,7 +577,6 @@ class TestCalendarEntityEdgeCases:
         entity.hass = hass
         entity._ical_url = "http://test.local/calendar.ics"
 
-        local_tz = ZoneInfo("Europe/Berlin")
         now = dt_util.now()
 
         # Create events: one past, one current, one future
@@ -631,14 +627,17 @@ class TestCalendarEntityEdgeCases:
         mock_coordinator,
         calendar_config_entry,
     ) -> None:
-        """Test that HTTP errors are handled gracefully."""
+        """An HTTP error raises and keeps the events of the last good fetch (#78)."""
         hass.config.time_zone = "Europe/Berlin"
         dt_util.set_default_time_zone(ZoneInfo("Europe/Berlin"))
 
         entity = GrocyCalendarEntity(mock_coordinator, calendar_config_entry)
         entity.hass = hass
         entity._ical_url = "http://test.local/calendar.ics"
-        entity._events = []
+        old_event = CalendarEvent(
+            summary="Old", start=date(2026, 2, 3), end=date(2026, 2, 4)
+        )
+        entity._events = [old_event]
 
         with patch(
             "custom_components.grocy.calendar.async_get_clientsession"
@@ -648,10 +647,136 @@ class TestCalendarEntityEdgeCases:
             start_date = datetime(2026, 2, 1, tzinfo=ZoneInfo("Europe/Berlin"))
             end_date = datetime(2026, 2, 28, tzinfo=ZoneInfo("Europe/Berlin"))
 
-            # Should not raise, just return without updating events
+            with pytest.raises(HomeAssistantError, match="HTTP 500"):
+                await entity._update_events(start_date, end_date)
+
+        assert entity._events == [old_event]
+
+    @pytest.mark.asyncio
+    async def test_failed_sync_keeps_events_and_retries(
+        self,
+        hass,
+        mock_coordinator,
+        calendar_config_entry,
+    ) -> None:
+        """A failed periodic sync keeps the events and is not counted as done (#78)."""
+        entity = GrocyCalendarEntity(mock_coordinator, calendar_config_entry)
+        entity.hass = hass
+        entity.async_write_ha_state = MagicMock()
+        entity._ical_url = "http://test.local/calendar.ics"
+        old_event = CalendarEvent(
+            summary="Old", start=date(2026, 2, 3), end=date(2026, 2, 4)
+        )
+        entity._events = [old_event]
+
+        session = MagicMock()
+        session.get.side_effect = TimeoutError
+        with patch(
+            "custom_components.grocy.calendar.async_get_clientsession",
+            return_value=session,
+        ):
+            await entity._async_update_calendar(dt_util.now())
+
+        assert entity._events == [old_event]
+        assert entity._last_update is None
+
+    @pytest.mark.asyncio
+    async def test_get_events_returns_event_in_progress(
+        self,
+        hass,
+        mock_coordinator,
+        calendar_config_entry,
+    ) -> None:
+        """An event that started before the range and is still going is kept (#79)."""
+        now = dt_util.now()
+        entity = GrocyCalendarEntity(mock_coordinator, calendar_config_entry)
+        entity.hass = hass
+        entity._ical_url = "http://test.local/calendar.ics"
+        entity._last_update = now
+        in_progress = CalendarEvent(
+            summary="Long", start=now - timedelta(days=2), end=now + timedelta(days=2)
+        )
+        today = CalendarEvent(
+            summary="Today", start=now.date(), end=now.date() + timedelta(days=1)
+        )
+        tomorrow = CalendarEvent(
+            summary="Tomorrow",
+            start=now.date() + timedelta(days=1),
+            end=now.date() + timedelta(days=2),
+        )
+        entity._events = [in_progress, today, tomorrow]
+
+        events = await entity.async_get_events(
+            hass, now - timedelta(minutes=1), now + timedelta(minutes=1)
+        )
+
+        assert events == [in_progress, today]
+        assert entity.event == in_progress
+
+    @pytest.mark.asyncio
+    async def test_ical_fetch_sends_api_key_and_verify_ssl(
+        self,
+        hass,
+        mock_coordinator,
+        calendar_config_entry,
+    ) -> None:
+        """
+        The iCal fetch authenticates and uses the configured SSL setting.
+
+        Grocy 4.7.0 answered the sharing link with 401 unless the API key was
+        sent, and a self-signed instance needs verify_ssl=False on this request
+        too, not only on the sharing-link lookup.
+        """
+        entity = GrocyCalendarEntity(mock_coordinator, calendar_config_entry)
+        entity.hass = hass
+        entity._ical_url = "https://test.local/calendar.ics"
+
+        with patch(
+            "custom_components.grocy.calendar.async_get_clientsession"
+        ) as mock_get_session:
+            session = _create_mock_session(_create_ical_calendar([]))
+            mock_get_session.return_value = session
+
+            start_date = datetime(2026, 2, 1, tzinfo=UTC)
+            end_date = datetime(2026, 2, 28, tzinfo=UTC)
             await entity._update_events(start_date, end_date)
 
-        assert entity._events == []
+        mock_get_session.assert_called_once_with(hass, verify_ssl=False)
+        session.get.assert_called_once()
+        assert session.get.call_args.args[0] == "https://test.local/calendar.ics"
+        assert session.get.call_args.kwargs["headers"] == {
+            "GROCY-API-KEY": "test-token"
+        }
+
+    @pytest.mark.asyncio
+    async def test_ical_fetch_verifies_ssl_when_configured(
+        self,
+        hass,
+        mock_coordinator,
+        calendar_config_entry_data,
+    ) -> None:
+        """verify_ssl=True in the entry reaches the iCal request."""
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            title="Grocy",
+            data={**calendar_config_entry_data, CONF_VERIFY_SSL: True},
+            entry_id="test-calendar-entry-ssl",
+        )
+        entity = GrocyCalendarEntity(mock_coordinator, entry)
+        entity.hass = hass
+        entity._ical_url = "https://test.local/calendar.ics"
+
+        with patch(
+            "custom_components.grocy.calendar.async_get_clientsession"
+        ) as mock_get_session:
+            mock_get_session.return_value = _create_mock_session(
+                _create_ical_calendar([])
+            )
+            await entity._update_events(
+                datetime(2026, 2, 1, tzinfo=UTC), datetime(2026, 2, 28, tzinfo=UTC)
+            )
+
+        mock_get_session.assert_called_once_with(hass, verify_ssl=True)
 
 
 @pytest.mark.feature("calendar")
@@ -723,6 +848,8 @@ class TestCalendarEntityTimezoneEdgeCases:
                 CONF_API_KEY: "test-token",
                 CONF_PORT: 9192,
                 CONF_VERIFY_SSL: False,
+            },
+            options={
                 CONF_CALENDAR_SYNC_INTERVAL: 5,
                 CONF_CALENDAR_FIX_TIMEZONE: True,
             },
@@ -804,6 +931,8 @@ class TestCalendarEntityConfiguration:
                 CONF_API_KEY: "test-token",
                 CONF_PORT: 9192,
                 CONF_VERIFY_SSL: False,
+            },
+            options={
                 CONF_CALENDAR_FIX_TIMEZONE: False,
             },
             entry_id="test-tz-disabled",
@@ -845,6 +974,8 @@ class TestCalendarEntityConfiguration:
                 CONF_API_KEY: "test-token",
                 CONF_PORT: 9192,
                 CONF_VERIFY_SSL: False,
+            },
+            options={
                 CONF_CALENDAR_SYNC_INTERVAL: 15,
             },
             entry_id="test-sync-custom",
@@ -852,3 +983,28 @@ class TestCalendarEntityConfiguration:
 
         entity = GrocyCalendarEntity(mock_coordinator, config_entry)
         assert entity._sync_interval_minutes == 15
+
+    @pytest.mark.parametrize("saved_interval", [0, -5])
+    def test_sync_interval_below_one_minute_is_raised_to_one(
+        self,
+        mock_coordinator,
+        saved_interval,
+    ) -> None:
+        """An entry saved with 0 must not schedule the sync in a tight loop (#76)."""
+        config_entry = MockConfigEntry(
+            domain=DOMAIN,
+            title="Grocy",
+            data={
+                CONF_URL: "https://demo.grocy.info",
+                CONF_API_KEY: "test-token",
+                CONF_PORT: 9192,
+                CONF_VERIFY_SSL: False,
+            },
+            options={
+                CONF_CALENDAR_SYNC_INTERVAL: saved_interval,
+            },
+            entry_id="test-sync-zero",
+        )
+
+        entity = GrocyCalendarEntity(mock_coordinator, config_entry)
+        assert entity._sync_interval_minutes == 1

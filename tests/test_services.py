@@ -1,4 +1,5 @@
-"""Service handler tests.
+"""
+Service handler tests.
 
 Features: stock_management, shopping_list, chore_management, task_management,
           battery_tracking, meal_planning, generic_crud, calendar
@@ -7,12 +8,21 @@ See: docs/FEATURES.md
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import requests
+import voluptuous as vol
 from grocy.data_models.generic import EntityType
+from grocy.data_models.product import Product, QuantityUnit
+from grocy.errors import GrocyError
 from grocy.grocy_api_client import TransactionType
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import SupportsResponse
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.grocy import services
 from custom_components.grocy.const import DOMAIN
@@ -43,13 +53,17 @@ async def test_add_product_service_converts_price(hass, coordinator) -> None:
 
     await services.async_add_product_service(hass, coordinator, data)
 
-    coordinator.grocy_api.stock.add.assert_called_once_with(5, 2.0, 1.25)
+    coordinator.grocy_api.stock.add.assert_called_once_with(
+        5, 2.0, 1.25, best_before_date=None
+    )
 
 
 @pytest.mark.feature("stock_management")
 @pytest.mark.asyncio
-async def test_add_product_service_defaults_price_zero(hass, coordinator) -> None:
-    """Verify empty price defaults to 0.0."""
+async def test_add_product_service_empty_price_sends_no_price(
+    hass, coordinator
+) -> None:
+    """Verify an empty price sends no price."""
     data = {
         services.SERVICE_PRODUCT_ID: 8,
         services.SERVICE_AMOUNT: 1.0,
@@ -58,7 +72,9 @@ async def test_add_product_service_defaults_price_zero(hass, coordinator) -> Non
 
     await services.async_add_product_service(hass, coordinator, data)
 
-    coordinator.grocy_api.stock.add.assert_called_once_with(8, 1.0, 0.0)
+    coordinator.grocy_api.stock.add.assert_called_once_with(
+        8, 1.0, None, best_before_date=None
+    )
 
 
 @pytest.mark.feature("stock_management")
@@ -351,6 +367,22 @@ async def test_async_force_update_entity_updates_matching_entity() -> None:
 
 @pytest.mark.feature("cross_cutting")
 @pytest.mark.asyncio
+async def test_async_force_update_entity_skips_entity_without_hass() -> None:
+    """Verify force update skips entities that are not attached to hass."""
+    entity = SimpleNamespace(
+        entity_description=SimpleNamespace(key=services.ATTR_TASKS),
+        hass=None,
+        async_update_ha_state=AsyncMock(),
+    )
+    coordinator = SimpleNamespace(entities=[entity])
+
+    await services._async_force_update_entity(coordinator, services.ATTR_TASKS)
+
+    entity.async_update_ha_state.assert_not_awaited()
+
+
+@pytest.mark.feature("cross_cutting")
+@pytest.mark.asyncio
 async def test_async_force_update_entity_ignores_missing() -> None:
     """Verify force update handles missing entity."""
     coordinator = SimpleNamespace(entities=[])
@@ -361,63 +393,58 @@ async def test_async_force_update_entity_ignores_missing() -> None:
 # ─── async_setup_services ────────────────────────────────────────────────────
 
 
+def _setup_services(hass, entry, grocy_api, entities=()) -> None:
+    """Register the actions and load the entry, as async_setup and setup do."""
+    entry.add_to_hass(hass)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    entry.runtime_data = SimpleNamespace(grocy_api=grocy_api, entities=list(entities))
+    services.async_setup_services(hass)
+
+
 @pytest.mark.feature("cross_cutting")
 @pytest.mark.asyncio
-async def test_async_setup_services_registers_all_services(
-    hass, mock_config_entry, mock_grocy
-) -> None:
-    """Verify all 13 services are registered."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-
-    await services.async_setup_services(hass, mock_config_entry)
+async def test_async_setup_services_registers_all_services(hass) -> None:
+    """Verify all actions are registered, also with no entry loaded."""
+    services.async_setup_services(hass)
 
     registered = hass.services.async_services().get(DOMAIN, {})
     for service_name, _schema in services.SERVICES_WITH_ACCOMPANYING_SCHEMA:
         assert service_name in registered, f"Service {service_name} not registered"
+    assert (
+        hass.services.supports_response(DOMAIN, services.SERVICE_SCAN_BARCODE)
+        == SupportsResponse.OPTIONAL
+    )
 
 
 @pytest.mark.feature("cross_cutting")
 @pytest.mark.asyncio
-async def test_async_setup_services_skips_if_already_registered(
+async def test_action_without_loaded_entry_raises(hass, mock_config_entry) -> None:
+    """An action call with no loaded entry gives a clear error, not a traceback."""
+    mock_config_entry.add_to_hass(hass)
+    services.async_setup_services(hass)
+
+    with pytest.raises(ServiceValidationError, match="not loaded"):
+        await hass.services.async_call(
+            DOMAIN, services.SERVICE_COMPLETE_TASK, {"task_id": 1}, blocking=True
+        )
+
+
+@pytest.mark.feature("cross_cutting")
+@pytest.mark.asyncio
+async def test_action_uses_the_current_coordinator(
     hass, mock_config_entry, mock_grocy
 ) -> None:
-    """Verify no duplicate registration."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
+    """After a reload, actions use the new coordinator, not the first one."""
+    _setup_services(hass, mock_config_entry, mock_grocy)
+    new_grocy = MagicMock()
+    mock_config_entry.runtime_data = SimpleNamespace(grocy_api=new_grocy, entities=[])
 
-    await services.async_setup_services(hass, mock_config_entry)
-    count_before = len(hass.services.async_services().get(DOMAIN, {}))
+    await hass.services.async_call(
+        DOMAIN, services.SERVICE_COMPLETE_TASK, {"task_id": 1}, blocking=True
+    )
 
-    await services.async_setup_services(hass, mock_config_entry)
-    count_after = len(hass.services.async_services().get(DOMAIN, {}))
-
-    assert count_before == count_after
-
-
-# ─── async_unload_services ───────────────────────────────────────────────────
-
-
-@pytest.mark.feature("cross_cutting")
-@pytest.mark.asyncio
-async def test_async_unload_services_removes_all(
-    hass, mock_config_entry, mock_grocy
-) -> None:
-    """Verify all services removed on unload."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-
-    await services.async_setup_services(hass, mock_config_entry)
-    assert hass.services.async_services().get(DOMAIN)
-
-    await services.async_unload_services(hass)
-
-    assert not hass.services.async_services().get(DOMAIN)
-
-
-@pytest.mark.feature("cross_cutting")
-@pytest.mark.asyncio
-async def test_async_unload_services_noop_if_not_registered(hass) -> None:
-    """Verify graceful no-op if not registered."""
-    # Should not raise
-    await services.async_unload_services(hass)
+    new_grocy.tasks.complete.assert_called_once_with(1)
+    mock_grocy.tasks.complete.assert_not_called()
 
 
 # ─── consume_product defaults to CONSUME transaction_type ─────────────────────
@@ -434,7 +461,7 @@ async def test_consume_product_defaults_transaction_type(hass, coordinator) -> N
 
     await services.async_consume_product_service(hass, coordinator, data)
 
-    _, args, kwargs = coordinator.grocy_api.stock.consume.mock_calls[0]
+    _, _, kwargs = coordinator.grocy_api.stock.consume.mock_calls[0]
     assert kwargs["transaction_type"] == TransactionType.CONSUME
 
 
@@ -444,7 +471,7 @@ async def test_consume_product_defaults_transaction_type(hass, coordinator) -> N
 @pytest.mark.feature("stock_management")
 @pytest.mark.asyncio
 async def test_add_product_service_no_price_key(hass, coordinator) -> None:
-    """Verify missing price key defaults to 0.0."""
+    """Verify a missing price key sends no price."""
     data = {
         services.SERVICE_PRODUCT_ID: 10,
         services.SERVICE_AMOUNT: 5.0,
@@ -452,7 +479,74 @@ async def test_add_product_service_no_price_key(hass, coordinator) -> None:
 
     await services.async_add_product_service(hass, coordinator, data)
 
-    coordinator.grocy_api.stock.add.assert_called_once_with(10, 5.0, 0.0)
+    coordinator.grocy_api.stock.add.assert_called_once_with(
+        10, 5.0, None, best_before_date=None
+    )
+
+
+# ─── add_product best before date ────────────────────────────────────────────
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_add_product_service_passes_best_before_date(hass, coordinator) -> None:
+    """Verify the best before date is forwarded to Grocy."""
+    data = {
+        services.SERVICE_PRODUCT_ID: 5,
+        services.SERVICE_AMOUNT: 1.0,
+        services.SERVICE_PRICE: "1.99",
+        services.SERVICE_BEST_BEFORE_DATE: dt.date(2019, 1, 19),
+    }
+
+    await services.async_add_product_service(hass, coordinator, data)
+
+    coordinator.grocy_api.stock.add.assert_called_once_with(
+        5, 1.0, 1.99, best_before_date=dt.date(2019, 1, 19)
+    )
+
+
+@pytest.mark.feature("stock_management")
+def test_add_product_schema_coerces_best_before_date() -> None:
+    """Verify the schema turns a date string into the date grocy-py expects."""
+    validated = services.SERVICE_ADD_PRODUCT_SCHEMA(
+        {
+            services.SERVICE_PRODUCT_ID: "3",
+            services.SERVICE_AMOUNT: "1",
+            services.SERVICE_BEST_BEFORE_DATE: "2019-01-19",
+        }
+    )
+
+    assert validated[services.SERVICE_BEST_BEFORE_DATE] == dt.date(2019, 1, 19)
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.parametrize("value", ["", "19-01-2019", "not-a-date"])
+def test_add_product_schema_rejects_bad_best_before_date(value) -> None:
+    """Verify an unparseable best before date is rejected, not silently dropped."""
+    with pytest.raises(vol.Invalid):
+        services.SERVICE_ADD_PRODUCT_SCHEMA(
+            {
+                services.SERVICE_PRODUCT_ID: "3",
+                services.SERVICE_AMOUNT: "1",
+                services.SERVICE_BEST_BEFORE_DATE: value,
+            }
+        )
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_add_product_service_no_best_before_date(hass, coordinator) -> None:
+    """Verify an omitted best before date is sent as None."""
+    data = {
+        services.SERVICE_PRODUCT_ID: 7,
+        services.SERVICE_AMOUNT: 1.0,
+    }
+
+    await services.async_add_product_service(hass, coordinator, data)
+
+    coordinator.grocy_api.stock.add.assert_called_once_with(
+        7, 1.0, None, best_before_date=None
+    )
 
 
 # ─── execute_chore with empty done_by ────────────────────────────────────────
@@ -473,9 +567,7 @@ async def test_execute_chore_empty_done_by(hass, coordinator) -> None:
     ):
         await services.async_execute_chore_service(hass, coordinator, data)
 
-    coordinator.grocy_api.chores.execute.assert_called_once_with(
-        7, None, skipped=False
-    )
+    coordinator.grocy_api.chores.execute.assert_called_once_with(7, None, skipped=False)
 
 
 # ─── open_product with substitution enabled ──────────────────────────────────
@@ -511,7 +603,9 @@ async def test_remove_product_shopping_list_id_key(hass, coordinator) -> None:
 
     await services.async_remove_product_in_shopping_list(hass, coordinator, data)
 
-    coordinator.grocy_api.shopping_list.remove_product.assert_called_once_with(5, 3, 1.0)
+    coordinator.grocy_api.shopping_list.remove_product.assert_called_once_with(
+        5, 3, 1.0
+    )
 
 
 # ─── add_missing_products with explicit list_id ──────────────────────────────
@@ -523,9 +617,7 @@ async def test_add_missing_products_explicit_list_id(hass, coordinator) -> None:
     """Verify accepts explicit list ID."""
     data = {services.SERVICE_LIST_ID: 7}
 
-    await services.async_add_missing_products_to_shopping_list(
-        hass, coordinator, data
-    )
+    await services.async_add_missing_products_to_shopping_list(hass, coordinator, data)
 
     coordinator.grocy_api.shopping_list.add_missing_products.assert_called_once_with(7)
 
@@ -576,8 +668,7 @@ async def test_dispatcher_routes_add_product(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes add_product correctly."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -595,8 +686,7 @@ async def test_dispatcher_routes_open_product(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes open_product correctly."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -614,8 +704,7 @@ async def test_dispatcher_routes_consume_product(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes consume_product correctly."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -633,8 +722,7 @@ async def test_dispatcher_routes_execute_chore(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes execute_chore correctly."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -652,8 +740,7 @@ async def test_dispatcher_routes_complete_task(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes complete_task."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -671,8 +758,7 @@ async def test_dispatcher_routes_consume_recipe(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes consume_recipe."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -690,8 +776,7 @@ async def test_dispatcher_routes_track_battery(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes track_battery."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -709,8 +794,7 @@ async def test_dispatcher_routes_add_generic(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes add_generic."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -728,8 +812,7 @@ async def test_dispatcher_routes_update_generic(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes update_generic."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -751,8 +834,7 @@ async def test_dispatcher_routes_delete_generic(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes delete_generic."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -770,8 +852,7 @@ async def test_dispatcher_routes_add_missing_products(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes add_missing_products."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -789,8 +870,7 @@ async def test_dispatcher_routes_remove_product_in_shopping_list(
     hass, mock_config_entry, mock_grocy
 ) -> None:
     """Verify dispatcher routes remove_product."""
-    hass.data[DOMAIN] = SimpleNamespace(grocy_api=mock_grocy, entities=[])
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy)
 
     await hass.services.async_call(
         DOMAIN,
@@ -842,10 +922,7 @@ async def test_dispatcher_routes_sync_calendar(
     mock_calendar_entity.entity_description = SimpleNamespace(key="calendar")
     mock_calendar_entity._async_update_calendar = AsyncMock()
 
-    hass.data[DOMAIN] = SimpleNamespace(
-        grocy_api=mock_grocy, entities=[mock_calendar_entity]
-    )
-    await services.async_setup_services(hass, mock_config_entry)
+    _setup_services(hass, mock_config_entry, mock_grocy, [mock_calendar_entity])
 
     await hass.services.async_call(
         DOMAIN,
@@ -855,3 +932,303 @@ async def test_dispatcher_routes_sync_calendar(
     )
 
     mock_calendar_entity._async_update_calendar.assert_awaited_once()
+
+
+# ─── inventory_product ──────────────────────────────────────────────────────
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_inventory_product_service(hass, coordinator) -> None:
+    """Verify inventory sets the counted amount with the optional fields."""
+    data = services.SERVICE_INVENTORY_PRODUCT_SCHEMA(
+        {
+            services.SERVICE_PRODUCT_ID: "5",
+            services.SERVICE_NEW_AMOUNT: "4",
+            services.SERVICE_BEST_BEFORE_DATE: "2026-12-31",
+            services.SERVICE_LOCATION_ID: "2",
+            services.SERVICE_PRICE: "1.50",
+        }
+    )
+
+    await services.async_inventory_product_service(hass, coordinator, data)
+
+    coordinator.grocy_api.stock.inventory.assert_called_once_with(
+        5,
+        4.0,
+        best_before_date=dt.date(2026, 12, 31),
+        location_id=2,
+        price=1.5,
+        get_details=False,
+    )
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_inventory_product_service_only_amount(hass, coordinator) -> None:
+    """Verify inventory without optional fields sends no values for them."""
+    data = services.SERVICE_INVENTORY_PRODUCT_SCHEMA(
+        {services.SERVICE_PRODUCT_ID: 5, services.SERVICE_NEW_AMOUNT: 0}
+    )
+
+    await services.async_inventory_product_service(hass, coordinator, data)
+
+    coordinator.grocy_api.stock.inventory.assert_called_once_with(
+        5, 0.0, best_before_date=None, location_id=None, price=None, get_details=False
+    )
+
+
+@pytest.mark.feature("stock_management")
+def test_inventory_product_schema_rejects_a_negative_amount() -> None:
+    """Verify a negative counted amount is not accepted."""
+    with pytest.raises(vol.Invalid):
+        services.SERVICE_INVENTORY_PRODUCT_SCHEMA(
+            {services.SERVICE_PRODUCT_ID: 5, services.SERVICE_NEW_AMOUNT: -1}
+        )
+
+
+# ─── scan_barcode ───────────────────────────────────────────────────────────
+
+
+def _grocy_error(status: int, message: str) -> GrocyError:
+    response = requests.Response()
+    response.status_code = status
+    response._content = json.dumps({"error_message": message}).encode()
+    return GrocyError(response)
+
+
+def _scanned_product(amount: float) -> Product:
+    return Product(
+        id=8,
+        name="Milk",
+        available_amount=amount,
+        amount_opened=1,
+        best_before_date=dt.datetime(2026, 12, 1, tzinfo=dt.UTC),
+        quantity_unit_stock=QuantityUnit(id=3, name="Bottle", name_plural="Bottles"),
+    )
+
+
+def _scan(data: dict) -> dict:
+    return services.SERVICE_SCAN_BARCODE_SCHEMA(data)
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_scan_barcode_lookup_changes_no_stock(hass, coordinator) -> None:
+    """Verify lookup only returns the product."""
+    stock = coordinator.grocy_api.stock
+    stock.product_by_barcode.return_value = _scanned_product(4)
+
+    response = await services.async_scan_barcode_service(
+        hass, coordinator, _scan({"barcode": " 4105250022331 ", "mode": "lookup"})
+    )
+
+    stock.product_by_barcode.assert_called_once_with("4105250022331")
+    stock.add_by_barcode.assert_not_called()
+    stock.consume_by_barcode.assert_not_called()
+    stock.open_by_barcode.assert_not_called()
+    assert response == {
+        "mode": "lookup",
+        "barcode": "4105250022331",
+        "product_id": 8,
+        "name": "Milk",
+        "amount": 4,
+        "amount_opened": 1,
+        "unit": "Bottle",
+        "unit_plural": "Bottles",
+        "best_before_date": "2026-12-01",
+    }
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_scan_barcode_add_returns_the_new_amount(hass, coordinator) -> None:
+    """Verify add sends no price when none is given, and returns the new stock."""
+    stock = coordinator.grocy_api.stock
+    stock.product_by_barcode.side_effect = [_scanned_product(4), _scanned_product(6)]
+
+    response = await services.async_scan_barcode_service(
+        hass,
+        coordinator,
+        _scan({"barcode": "grcy:p:8", "mode": "add", "amount": "2"}),
+    )
+
+    stock.add_by_barcode.assert_called_once_with(
+        "grcy:p:8", 2.0, None, None, get_details=False
+    )
+    assert response["amount"] == 6
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_scan_barcode_add_with_price_and_date(hass, coordinator) -> None:
+    """Verify add passes the price and the best before date."""
+    stock = coordinator.grocy_api.stock
+    stock.product_by_barcode.return_value = _scanned_product(1)
+
+    await services.async_scan_barcode_service(
+        hass,
+        coordinator,
+        _scan(
+            {
+                "barcode": "123",
+                "mode": "add",
+                "price": "1.99",
+                "best_before_date": "2026-12-31",
+            }
+        ),
+    )
+
+    stock.add_by_barcode.assert_called_once_with(
+        "123", 1.0, 1.99, dt.date(2026, 12, 31), get_details=False
+    )
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_scan_barcode_consume_and_open(hass, coordinator) -> None:
+    """Verify consume (with spoiled) and open use the barcode calls."""
+    stock = coordinator.grocy_api.stock
+    stock.product_by_barcode.return_value = _scanned_product(3)
+
+    await services.async_scan_barcode_service(
+        hass, coordinator, _scan({"barcode": "123", "mode": "consume", "spoiled": True})
+    )
+    await services.async_scan_barcode_service(
+        hass, coordinator, _scan({"barcode": "123", "mode": "open", "amount": 0.5})
+    )
+
+    stock.consume_by_barcode.assert_called_once_with(
+        "123", 1.0, spoiled=True, get_details=False
+    )
+    stock.open_by_barcode.assert_called_once_with("123", 0.5)
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_scan_barcode_unknown_barcode(hass, coordinator) -> None:
+    """Verify an unknown barcode gives a clear error and changes no stock."""
+    stock = coordinator.grocy_api.stock
+    stock.product_by_barcode.side_effect = _grocy_error(
+        400, "No product with barcode nope found"
+    )
+
+    with pytest.raises(ServiceValidationError, match="no product with the barcode"):
+        await services.async_scan_barcode_service(
+            hass, coordinator, _scan({"barcode": "nope", "mode": "consume"})
+        )
+
+    stock.consume_by_barcode.assert_not_called()
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_scan_barcode_grocy_refuses_the_change(hass, coordinator) -> None:
+    """Verify a refused change (for example not enough stock) gives Grocy's message."""
+    stock = coordinator.grocy_api.stock
+    stock.product_by_barcode.return_value = _scanned_product(0)
+    stock.consume_by_barcode.side_effect = _grocy_error(
+        400, "Amount to be consumed cannot be > current stock amount"
+    )
+
+    with pytest.raises(HomeAssistantError, match="cannot be > current stock"):
+        await services.async_scan_barcode_service(
+            hass, coordinator, _scan({"barcode": "123", "mode": "consume"})
+        )
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"barcode": "123", "mode": "transfer"},
+        {"barcode": "123", "mode": "add", "amount": 0},
+        {"barcode": " ", "mode": "lookup"},
+        {"mode": "lookup"},
+    ],
+)
+def test_scan_barcode_schema_rejects_bad_data(data) -> None:
+    """Verify an unknown mode, a zero amount and an empty barcode are rejected."""
+    with pytest.raises(vol.Invalid):
+        _scan(data)
+
+
+@pytest.mark.feature("stock_management")
+@pytest.mark.asyncio
+async def test_scan_barcode_action_returns_the_product(
+    hass, mock_config_entry, mock_grocy
+) -> None:
+    """Verify the registered action returns the product as response data."""
+    _setup_services(hass, mock_config_entry, mock_grocy)
+    mock_grocy.stock.product_by_barcode.return_value = _scanned_product(2)
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        services.SERVICE_SCAN_BARCODE,
+        {"barcode": "123", "mode": "lookup"},
+        blocking=True,
+        return_response=True,
+    )
+
+    assert response["name"] == "Milk"
+    assert response["amount"] == 2
+
+    # Without return_response the action still works.
+    await hass.services.async_call(
+        DOMAIN,
+        services.SERVICE_SCAN_BARCODE,
+        {"barcode": "123", "mode": "open"},
+        blocking=True,
+    )
+    mock_grocy.stock.open_by_barcode.assert_called_once_with("123", 1.0)
+
+
+# ─── reschedule_chore ───────────────────────────────────────────────────────
+
+
+@pytest.mark.feature("chore_management")
+@pytest.mark.asyncio
+async def test_reschedule_chore_service_uses_home_assistant_time(
+    hass, coordinator
+) -> None:
+    """Verify a time without a zone is Home Assistant local time."""
+    await hass.config.async_set_time_zone("Europe/Amsterdam")
+    data = services.SERVICE_RESCHEDULE_CHORE_SCHEMA(
+        {
+            services.SERVICE_CHORE_ID: "3",
+            services.SERVICE_RESCHEDULED_DATE: "2026-11-20 10:00:00",
+            services.SERVICE_ASSIGNED_TO: "1",
+        }
+    )
+
+    with patch(
+        "custom_components.grocy.services._async_force_update_entity",
+        new_callable=AsyncMock,
+    ) as mock_refresh:
+        await services.async_reschedule_chore_service(hass, coordinator, data)
+
+    chore_id, rescheduled_date, assigned_to = (
+        coordinator.grocy_api.chores.reschedule.call_args.args
+    )
+    assert (chore_id, assigned_to) == (3, 1)
+    # 10:00 in Amsterdam (UTC+1 in November) is 09:00 UTC.
+    assert rescheduled_date.utcoffset() == dt.timedelta(hours=1)
+    assert rescheduled_date == dt.datetime(2026, 11, 20, 9, 0, tzinfo=dt.UTC)
+    mock_refresh.assert_awaited_once_with(coordinator, services.ATTR_CHORES)
+
+
+@pytest.mark.feature("chore_management")
+@pytest.mark.asyncio
+async def test_reschedule_chore_service_without_time_removes_it(
+    hass, coordinator
+) -> None:
+    """Verify no time removes the rescheduling."""
+    data = services.SERVICE_RESCHEDULE_CHORE_SCHEMA({services.SERVICE_CHORE_ID: 3})
+
+    with patch(
+        "custom_components.grocy.services._async_force_update_entity",
+        new_callable=AsyncMock,
+    ):
+        await services.async_reschedule_chore_service(hass, coordinator, data)
+
+    coordinator.grocy_api.chores.reschedule.assert_called_once_with(3, None, None)
